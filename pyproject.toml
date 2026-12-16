@@ -33,6 +33,7 @@ include = ["local_transcribe*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["--strict-markers"]
 markers = [
     "metal: needs local GGUF models, ffmpeg and sample audio on an Apple Silicon Mac",
 ]

@@ -137,21 +137,18 @@ def test_confirm_batch_restrict_replans_without_reanalysis(monkeypatch):
     assert not item.plan.cloud_recommended
 
 
-def test_transcribe_loads_working_directory_env_before_global(tmp_path, monkeypatch):
+def test_transcribe_loads_working_directory_env_before_global(
+    isolated_env, monkeypatch
+):
     from local_transcribe import models
 
-    home = tmp_path / "home"
+    home = isolated_env
     (home / ".config" / "local-transcribe").mkdir(parents=True)
     (home / ".config" / "local-transcribe" / ".env").write_text(
         "ELEVENLABS_API_KEY=from-global\nELEVENLABS_BASE_URL=https://global.test/v1\n"
     )
-    (tmp_path / ".env").write_text("ELEVENLABS_API_KEY=from-cwd\n")
-    (tmp_path / "a.wav").write_bytes(b"x")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HOME", str(home))
-    for var in ("ELEVENLABS_API_KEY", "ELEVENLABS_BASE_URL"):
-        monkeypatch.setenv(var, "unset-after-test")
-        monkeypatch.delenv(var)
+    Path(".env").write_text("ELEVENLABS_API_KEY=from-cwd\n")
+    Path("a.wav").write_bytes(b"x")
     monkeypatch.setattr(models, "ModelCache", lambda: None)
     seen = {}
 
