@@ -15,7 +15,8 @@ dependencies = [
     "httpx",
     "numpy",
     "python-dotenv",
-    "transcribe-cpp>=0.4.1",
+    # Held below 0.5 until the metal tier (`pytest -m metal`) passes on 0.6 on an Apple Silicon Mac.
+    "transcribe-cpp>=0.4.1,<0.5",
 ]
 
 [project.optional-dependencies]

@@ -195,6 +195,8 @@ pytest
 
 `pytest -m "not metal"` runs the unit tests on any platform, and CI runs the same command. A plain `pytest` also runs the `metal` tests, which need the GGUF models and `ffmpeg`. The `metal` tests synthesize a 15-second English clip with macOS `say`. To test against your own recording instead, set `LOCAL_TRANSCRIBE_SAMPLE_AUDIO` to its path.
 
+Every test runs with a throwaway `HOME` and working directory, no `ELEVENLABS_*` variables and the network blocked, so an API key in your `.env` never reaches the tests and no test can upload audio.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
