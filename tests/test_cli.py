@@ -161,3 +161,100 @@ def test_transcribe_loads_working_directory_env_before_global(
 
     assert cli.main(["--engine", "cloud", "--plan", "a.wav"]) == 0
     assert seen == {"key": "from-cwd", "base_url": "https://global.test/v1"}
+
+
+def _inputs(tmp_path, *names: str) -> list[Path]:
+    paths = []
+    for name in names:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\x00" * 64)
+        paths.append(path)
+    return paths
+
+
+def _transcripts(root: Path) -> list[Path]:
+    return sorted(root.rglob("*.transcript.jsonl*"))
+
+
+def test_stdout_mode_prints_one_json_line_per_file_and_nothing_else(
+    offline_pipeline, tmp_path, capsys
+):
+    a, b = _inputs(tmp_path, "a.wav", "b.wav")
+
+    assert cli.main(["-y", "-o", "-", str(a), str(b)]) == 0
+
+    out, err = capsys.readouterr()
+    payloads = [json.loads(line) for line in out.splitlines()]
+    assert [p["source_file"] for p in payloads] == [str(a), str(b)]
+    assert all(p["schema_version"] == 2 for p in payloads)
+    assert [w["text"] for w in payloads[0]["words"]] == ["Hello", "world."]
+    assert "Receipt" in err and "Segmentation:" in err
+    assert "2 transcribed, 0 failed" in err
+    assert _transcripts(tmp_path) == []
+
+
+def test_default_output_lands_next_to_each_input(offline_pipeline, tmp_path):
+    a, b = _inputs(tmp_path, "one/a.wav", "two/b.m4a")
+
+    assert cli.main(["-y", str(a), str(b)]) == 0
+
+    assert _transcripts(tmp_path) == [
+        tmp_path / "one" / "a.wav.transcript.jsonl",
+        tmp_path / "two" / "b.m4a.transcript.jsonl",
+    ]
+    payload = json.loads((tmp_path / "two" / "b.m4a.transcript.jsonl").read_text())
+    assert payload["source_file"] == str(b)
+    assert payload["text"] == "Hello world."
+
+
+def test_a_file_that_fails_to_transcribe_does_not_stop_the_batch(
+    offline_pipeline, tmp_path, capsys
+):
+    bad, good = _inputs(tmp_path, "bad.wav", "good.wav")
+    offline_pipeline.fail_asr.add("bad.wav")
+
+    assert cli.main(["-y", str(bad), str(good)]) == cli.EXIT_FAILED
+
+    assert _transcripts(tmp_path) == [tmp_path / "good.wav.transcript.jsonl"]
+    err = capsys.readouterr().err
+    assert f"✗ {bad}: decoder failed" in err
+    assert "1 transcribed, 1 failed" in err
+
+
+def test_a_file_that_fails_to_decode_does_not_stop_the_batch(
+    offline_pipeline, tmp_path, capsys
+):
+    bad, good = _inputs(tmp_path, "bad.wav", "good.wav")
+    offline_pipeline.fail_decode.add("bad.wav")
+
+    assert cli.main(["-y", str(bad), str(good)]) == cli.EXIT_FAILED
+
+    assert _transcripts(tmp_path) == [tmp_path / "good.wav.transcript.jsonl"]
+    assert "1 transcribed, 1 failed" in capsys.readouterr().err
+
+
+def test_plan_only_prints_the_plan_and_transcribes_nothing(
+    offline_pipeline, tmp_path, capsys
+):
+    (a,) = _inputs(tmp_path, "a.wav")
+
+    assert cli.main(["--plan", str(a)]) == 0
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "Pre-flight plan" in err and EN_MODEL in err
+    assert offline_pipeline.model.calls == []
+    assert _transcripts(tmp_path) == []
+
+
+def test_same_named_inputs_colliding_in_one_output_dir_exit_2(
+    offline_pipeline, tmp_path
+):
+    a1, a2 = _inputs(tmp_path, "x/a.wav", "y/a.wav")
+    out = tmp_path / "out"
+
+    assert cli.main(["-y", "-o", f"{out}/", str(a1), str(a2)]) == cli.EXIT_USAGE
+
+    assert not out.exists()
+    assert offline_pipeline.model.calls == []
