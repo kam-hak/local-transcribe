@@ -1,9 +1,12 @@
 import itertools
 from types import SimpleNamespace
 
+import fakes
 import httpx
 import numpy as np
 import pytest
+import transcribe_cpp
+from fakes import FakeModelCache
 
 from local_transcribe import analyze as analyze_mod
 from local_transcribe.analyze import analyze_audio, build_windows, sample_indices
@@ -295,3 +298,204 @@ def test_execute_plan_cloud_segments_and_provenance(scribe, tmp_path, monkeypatc
     assert prov.vocab_sha256 and len(prov.vocab_sha256) == 64
     assert prov.chunking_strategy == "uax29_uterm_pause_v1"
     assert prov.audio_prep == AUDIO_PREP_DESC
+
+
+# Local ASR glue: execute_plan on a fake transcribe.cpp model whose results are
+# transcribe_cpp's own dataclasses (see tests/fakes.py).
+
+SR = 16_000
+ASR_FILE = "asr.gguf"
+
+
+def _local_plan(dominant="en", diarizer=None):
+    return Plan("local", ASR_FILE, diarizer, False, (), ((dominant, 1.0),), dominant)
+
+
+def _silent_report(ms, dominant="en"):
+    return AcousticReport(ms, ms, (), ((dominant, 1.0),), dominant)
+
+
+def _run_local(model, seconds, cfg=None, dominant="en", models=None):
+    pcm = np.zeros(seconds * SR, dtype=np.float32)
+    cache = FakeModelCache({ASR_FILE: model, **(models or {})})
+    plan = _local_plan(dominant, diarizer=next(iter(models), None) if models else None)
+    report = _silent_report(seconds * 1000, dominant)
+    return execute_plan(plan, pcm, "clip.wav", report, cfg or TranscribeConfig(), cache)
+
+
+def _timed(words):
+    return [(w.text, w.start, w.end) for w in words]
+
+
+@pytest.mark.parametrize(
+    "pieces",
+    [
+        ["▁Hel", "lo", ",", "▁wor", "ld."],  # sentencepiece (Parakeet, Qwen3)
+        [" Hel", "lo", ",", " wor", "ld."],  # byte-level BPE (Whisper)
+    ],
+)
+def test_local_tokens_join_into_words_with_slice_offsets(pieces):
+    times = [(0, 100), (100, 200), (200, 250), (300, 400), (400, 500)]
+    tokens = [fakes.token(p, t0, t1) for p, (t0, t1) in zip(pieces, times)]
+    model = fakes.FakeModel(
+        fakes.caps(max_timestamp_kind="token", max_audio_ms=30_000),
+        lambda pcm, **kw: fakes.result("Hello, world.", tokens=tokens),
+    )
+
+    result = _run_local(model, 40)  # two slices: [0, 28 s) and [28 s, 40 s)
+
+    assert _timed(result.words) == [
+        ("Hello,", 0, 250),
+        ("world.", 300, 500),
+        ("Hello,", 28_000, 28_250),
+        ("world.", 28_300, 28_500),
+    ]
+
+
+def test_local_words_are_stripped_and_blank_words_dropped():
+    words = [
+        fakes.word(" Hello", 0, 400),
+        fakes.word(" ", 400, 450),
+        fakes.word("world.", 500, 900),
+    ]
+    model = fakes.FakeModel(
+        fakes.caps(), lambda pcm, **kw: fakes.result("Hello world.", words=words)
+    )
+
+    assert _timed(_run_local(model, 5).words) == [
+        ("Hello", 0, 400),
+        ("world.", 500, 900),
+    ]
+
+
+def test_segment_only_models_spread_words_evenly_over_each_segment():
+    segs = [fakes.segment(" one two three four ", 1000, 5000)]
+    model = fakes.FakeModel(
+        fakes.caps(max_timestamp_kind="segment"),
+        lambda pcm, **kw: fakes.result("one two three four", segments=segs),
+    )
+
+    assert _timed(_run_local(model, 6).words) == [
+        ("one", 1000, 2000),
+        ("two", 2000, 3000),
+        ("three", 3000, 4000),
+        ("four", 4000, 5000),
+    ]
+
+
+def _echo_model(**caps_kw):
+    return fakes.FakeModel(
+        fakes.caps(**caps_kw),
+        lambda pcm, **kw: fakes.result("hi", words=[fakes.word("hi", 10, 20)]),
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [("token", "word"), ("word", "word"), ("segment", "segment"), ("none", "none")],
+)
+def test_asr_asks_for_the_finest_timestamps_up_to_words(kind, expected):
+    model = _echo_model(max_timestamp_kind=kind)
+    _run_local(model, 5)
+    assert [kw["timestamps"] for _, kw in model.calls] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("languages", "expected"),
+    [(("en", "de"), "en"), (("en",), None), (("de", "fr"), None)],
+)
+def test_asr_pins_language_only_on_multilingual_models_that_know_it(
+    languages, expected
+):
+    model = _echo_model(languages=languages)
+    _run_local(model, 5, dominant="en")
+    assert model.calls[0][1]["language"] == expected
+
+
+@pytest.mark.parametrize(
+    ("features", "terms", "expected"),
+    [
+        ({"vocabulary"}, ("PostgreSQL", "GraphQL"), ["PostgreSQL", "GraphQL"]),
+        ((), ("PostgreSQL",), None),
+        ({"vocabulary"}, (), None),
+    ],
+)
+def test_asr_passes_vocabulary_only_when_the_model_supports_it(
+    features, terms, expected
+):
+    model = fakes.FakeModel(
+        fakes.caps(),
+        lambda pcm, **kw: fakes.result("hi", words=[fakes.word("hi", 10, 20)]),
+        features=features,
+    )
+    _run_local(model, 5, cfg=TranscribeConfig(vocab_terms=terms))
+    assert model.calls[0][1]["vocabulary"] == expected
+
+
+def test_bounded_models_get_every_slice_under_their_window():
+    model = _echo_model(max_audio_ms=30_000)
+
+    result = _run_local(model, 70)
+
+    lengths = [n for n, _ in model.calls]
+    assert lengths == [28 * SR, 28 * SR, 14 * SR]
+    assert [w.start for w in result.words] == [10, 28_010, 56_010]
+
+
+def _too_long_over(limit_s):
+    def run(pcm, **kw):
+        if len(pcm) > limit_s * SR:
+            raise transcribe_cpp.InputTooLong("input too long")
+        return fakes.result("hi", words=[fakes.word("hi", 10, 20)])
+
+    return run
+
+
+def test_unbounded_model_that_rejects_long_input_is_retried_in_windows():
+    model = fakes.FakeModel(fakes.caps(max_audio_ms=0), _too_long_over(28))
+
+    result = _run_local(model, 70)
+
+    assert [n for n, _ in model.calls] == [70 * SR, 28 * SR, 28 * SR, 14 * SR]
+    assert [w.start for w in result.words] == [10, 28_010, 56_010]
+
+
+def test_bounded_model_that_still_rejects_its_window_raises():
+    model = fakes.FakeModel(fakes.caps(max_audio_ms=30_000), _too_long_over(10))
+    with pytest.raises(transcribe_cpp.InputTooLong):
+        _run_local(model, 40)
+
+
+def test_slices_too_short_for_the_model_are_skipped():
+    def run(pcm, **kw):
+        if len(pcm) < 2 * SR:
+            raise transcribe_cpp.InputTooShort("input too short")
+        return fakes.result("hi", words=[fakes.word("hi", 10, 20)])
+
+    model = fakes.FakeModel(fakes.caps(max_audio_ms=30_000), run)
+
+    result = _run_local(model, 57)  # slices of 28 s, 28 s and 1 s
+
+    assert len(model.calls) == 3
+    assert [w.start for w in result.words] == [10, 28_010]
+    assert result.text == "hi hi"
+
+
+def test_local_diarization_labels_words_by_speaker_turn():
+    asr = fakes.FakeModel(
+        fakes.caps(),
+        lambda pcm, **kw: fakes.result(
+            "Hi. Yo.",
+            words=[fakes.word("Hi.", 100, 400), fakes.word("Yo.", 1200, 1500)],
+        ),
+    )
+    turns = [fakes.speaker_segment(0, 1000, 0), fakes.speaker_segment(1000, 2000, 1)]
+    diar = fakes.FakeModel(fakes.caps(), None, diarize=lambda pcm: turns)
+
+    result = _run_local(
+        asr, 5, cfg=TranscribeConfig(diarize=True), models={"diar.gguf": diar}
+    )
+
+    assert [w.speaker for w in result.words] == ["A", "B"]
+    assert [u.speaker for u in result.utterances] == ["A", "B"]
+    assert result.provenance.diarizer_model == "diar.gguf"
