@@ -12,7 +12,7 @@ from local_transcribe.planner import (
     make_plan,
     renormalize_report,
     summarize_languages,
-    with_engine,
+    with_cloud_engine,
 )
 from local_transcribe.segment import (
     assign_speakers_and_languages,
@@ -289,7 +289,7 @@ def test_renormalize_renormalizes_and_falls_back():
     assert renormalize_report(report, None) is report
 
 
-def test_cloud_engine_and_with_engine():
+def test_cloud_engine_and_with_cloud_engine():
     report = _report([_span(0, 400, ("en", 0.9)), _span(400, 600, ("sw", 0.9))])
     cloud = make_plan(
         report, TranscribeConfig(engine="cloud", diarize=True), cloud_available=True
@@ -301,19 +301,13 @@ def test_cloud_engine_and_with_engine():
     )
 
     local = make_plan(report, TranscribeConfig(diarize=True), cloud_available=True)
-    switched = with_engine(local, "cloud", diarize=True)
+    switched = with_cloud_engine(local)
     assert (switched.engine, switched.asr_model, switched.diarizer_model) == (
         "cloud",
         "scribe_v2",
         None,
     )
     assert switched.lang_shares == local.lang_shares
-    back = with_engine(switched, "local", diarize=True)
-    assert (back.engine, back.asr_model, back.diarizer_model) == (
-        "local",
-        WHISPER,
-        DIARIZER_MODEL,
-    )
 
 
 def _words(spec, speaker=None, language=None):

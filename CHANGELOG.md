@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Remove `transcribe_audio_file` from the package exports. Nothing in the CLI used it; call `decode_audio_pcm`, `analyze_audio`, `make_plan` and `execute_plan` instead, as the CLI does.
 - Hold `transcribe-cpp` below 0.5. A fresh install resolved 0.6.0, which has not yet passed the `metal` tests.
 - Offline tests now cover the privacy rules, the CLI pipeline, the local ASR glue and the language analyzer, and they run with no access to your `.env` files or the network.
 

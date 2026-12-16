@@ -9,7 +9,6 @@ from dataclasses import replace
 from local_transcribe.types import (
     AcousticReport,
     Plan,
-    ResolvedEngine,
     SpeechSpan,
     TranscribeConfig,
     normalize_lang_code,
@@ -245,21 +244,12 @@ def make_plan(
     )
 
 
-def with_engine(plan: Plan, engine: ResolvedEngine, diarize: bool) -> Plan:
-    """Return `plan` switched to `engine`, re-selecting models for it."""
-    if engine == "cloud":
-        return replace(
-            plan,
-            engine="cloud",
-            asr_model=CLOUD_ASR_MODEL,
-            diarizer_model=None,
-            reasons=plan.reasons + ("Switched to cloud (ElevenLabs Scribe v2)",),
-        )
-    model, _ = _route_local(_plan_langs(plan.lang_shares, plan.dominant_language))
+def with_cloud_engine(plan: Plan) -> Plan:
+    """Return `plan` switched to the ElevenLabs Scribe v2 cloud engine."""
     return replace(
         plan,
-        engine="local",
-        asr_model=model,
-        diarizer_model=DIARIZER_MODEL if diarize else None,
-        reasons=plan.reasons + (f"Switched to local ({model})",),
+        engine="cloud",
+        asr_model=CLOUD_ASR_MODEL,
+        diarizer_model=None,
+        reasons=plan.reasons + ("Switched to cloud (ElevenLabs Scribe v2)",),
     )

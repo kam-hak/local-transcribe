@@ -14,7 +14,6 @@ _LAZY_EXPORTS = {
     "pcm_duration_ms": "local_transcribe.audio",
     "analyze_audio": "local_transcribe.analyze",
     "execute_plan": "local_transcribe.transcribe",
-    "transcribe_audio_file": "local_transcribe.transcribe",
 }
 
 __all__ = list(_LAZY_EXPORTS)

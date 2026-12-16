@@ -12,15 +12,13 @@ import httpx
 import numpy as np
 import transcribe_cpp
 
-from local_transcribe.analyze import analyze_audio
 from local_transcribe.audio import (
     AUDIO_PREP_DESC,
     SAMPLE_RATE,
-    decode_audio_pcm,
     pcm_duration_ms,
 )
 from local_transcribe.models import ModelCache
-from local_transcribe.planner import CLOUD_ASR_MODEL, make_plan
+from local_transcribe.planner import CLOUD_ASR_MODEL
 from local_transcribe.segment import join_tokens, segment_words, speaker_label
 from local_transcribe.types import (
     AcousticReport,
@@ -328,19 +326,3 @@ def execute_plan(
         duration_ms=pcm_duration_ms(pcm) if len(pcm) else report.duration_ms,
         provenance=provenance,
     )
-
-
-def transcribe_audio_file(
-    audio_path: Path,
-    cfg: TranscribeConfig | None = None,
-    model_cache: ModelCache | None = None,
-) -> tuple[AcousticReport, Plan, TranscriptResult]:
-    """Decode, analyze, plan and transcribe one file."""
-    cfg = cfg or TranscribeConfig()
-    cache = model_cache or ModelCache()
-    audio_path = Path(audio_path)
-    pcm = decode_audio_pcm(audio_path)
-    report = analyze_audio(pcm, cfg, cache)
-    plan = make_plan(report, cfg, cloud_available=bool(os.getenv("ELEVENLABS_API_KEY")))
-    result = execute_plan(plan, pcm, audio_path, report, cfg, cache)
-    return report, plan, result
