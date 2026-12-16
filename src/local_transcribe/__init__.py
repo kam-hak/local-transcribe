@@ -9,12 +9,10 @@ _LAZY_EXPORTS = {
     "resolve_model_path": "local_transcribe.models",
     "AUDIO_PREP_DESC": "local_transcribe.audio",
     "SAMPLE_RATE": "local_transcribe.audio",
-    "SUPPORTED_AUDIO_EXTENSIONS": "local_transcribe.audio",
     "decode_audio_pcm": "local_transcribe.audio",
     "pcm_duration_ms": "local_transcribe.audio",
     "analyze_audio": "local_transcribe.analyze",
     "execute_plan": "local_transcribe.transcribe",
-    "transcribe_audio_file": "local_transcribe.transcribe",
 }
 
 __all__ = list(_LAZY_EXPORTS)

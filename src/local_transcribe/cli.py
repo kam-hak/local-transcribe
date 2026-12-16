@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from local_transcribe.planner import make_plan, renormalize_report, with_engine
+from local_transcribe.planner import make_plan, renormalize_report, with_cloud_engine
 from local_transcribe.segment import rechunk_jsonl_payload
 from local_transcribe.types import (
     AcousticReport,
@@ -232,7 +232,7 @@ def confirm_batch(
                 eprint("ELEVENLABS_API_KEY not set; cloud unavailable.")
                 continue
             for item in flagged:
-                item.plan = with_engine(item.plan, "cloud", cfg.diarize)
+                item.plan = with_cloud_engine(item.plan)
             return cfg
         if choice in ("r", "restrict"):
             try:

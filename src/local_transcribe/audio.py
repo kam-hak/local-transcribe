@@ -7,17 +7,6 @@ from pathlib import Path
 
 import numpy as np
 
-SUPPORTED_AUDIO_EXTENSIONS = {
-    ".mp3",
-    ".m4a",
-    ".wav",
-    ".flac",
-    ".aac",
-    ".ogg",
-    ".mp4",
-    ".opus",
-    ".webm",
-}
 SAMPLE_RATE = 16000
 AUDIO_PREP_DESC = "ffmpeg -ar 16000 -ac 1 -f f32le"
 
