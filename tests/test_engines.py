@@ -102,31 +102,47 @@ class _FakeSession:
 
 
 class _FakeAnalysisCache:
-    def __init__(self, n_segments):
+    """VAD finds `n_segments` 1.5 s speech runs; LangID returns `script[i]` as the top
+    language on its i-th call (English when the script runs out)."""
+
+    def __init__(self, n_segments, script=()):
         self.langid_calls = 0
+        self.script = list(script)
         segs = tuple(
-            SimpleNamespace(start_sample=i * 48_000, end_sample=i * 48_000 + 24_000)
+            transcribe_cpp.VadSegment(
+                start_sample=i * 48_000, end_sample=i * 48_000 + 24_000
+            )
             for i in range(n_segments)
         )
+        vad_result = transcribe_cpp.VadResult(probs=(), first_frame=0, segments=segs)
         self.vad = SimpleNamespace(
-            vad_session=lambda: _FakeSession(lambda pcm: SimpleNamespace(segments=segs))
+            vad_session=lambda: _FakeSession(lambda pcm: vad_result)
         )
         self.lid = SimpleNamespace(
-            langid_info=SimpleNamespace(min_audio_ms=500),
+            langid_info=transcribe_cpp.LangIdInfo(
+                sample_rate=16_000, n_labels=107, min_audio_ms=500, max_audio_ms=0
+            ),
             langid_session=lambda: _FakeSession(self._langid),
         )
 
     def _langid(self, pcm):
+        call = self.langid_calls
         self.langid_calls += 1
-        return SimpleNamespace(
-            candidates=(
-                SimpleNamespace(code="en", p=0.9),
-                SimpleNamespace(code="jpn", p=0.1),
-            )
+        top = self.script[call] if call < len(self.script) else "en"
+        other = "jpn" if top == "en" else "en"
+        return transcribe_cpp.LangIdResult(
+            candidates=(_candidate(0, top, 0.9), _candidate(1, other, 0.1)),
+            allowed_mass=1.0,
         )
 
     def get(self, filename, auto_download=True):
         return self.vad if filename == analyze_mod.VAD_MODEL_FILENAME else self.lid
+
+
+def _candidate(index, code, p):
+    return transcribe_cpp.LangIdCandidate(
+        index=index, code=code, name=code, p=p, logit=0.0
+    )
 
 
 def test_analyze_audio_samples_at_most_32_langid_windows():
@@ -138,6 +154,51 @@ def test_analyze_audio_samples_at_most_32_langid_windows():
     assert report.speech_ms == 80 * 1500
     assert report.dominant_language == "en"
     assert all(s.lang_probs[1][0] == "ja" for s in report.spans)
+
+
+def _nearest_sample(idx, sampled):
+    """The sampled window nearest `idx`, or None when two are equally near."""
+    dist = sorted((abs(idx - s), s) for s in sampled)
+    return None if dist[0][0] == dist[1][0] else dist[0][1]
+
+
+def test_unsampled_windows_take_the_nearest_sampled_language():
+    n = 80
+    sampled = sample_indices(n)
+    script = ["en"] * 16 + ["de"] * 16  # the first half of the recording is English
+    cache = _FakeAnalysisCache(n, script)
+
+    report = analyze_audio(
+        np.zeros(n * 48_000, dtype=np.float32), TranscribeConfig(), cache
+    )
+
+    lang_of_sample = dict(zip(sampled, script))
+    checked = 0
+    for idx, span in enumerate(report.spans):
+        nearest = _nearest_sample(idx, sampled)
+        if nearest is not None:
+            assert span.language == lang_of_sample[nearest], idx
+            checked += 1
+    assert checked > n // 2
+    assert {s.language for s in report.spans} == {"en", "de"}
+
+
+def test_a_one_off_outlier_sample_does_not_spread_to_its_neighbours():
+    n = 80
+    sampled = sample_indices(n)
+    outlier = sampled[10]
+    script = ["en"] * 32
+    script[10] = "cy"  # one Welsh-sounding window in an English recording
+    cache = _FakeAnalysisCache(n, script)
+
+    report = analyze_audio(
+        np.zeros(n * 48_000, dtype=np.float32), TranscribeConfig(), cache
+    )
+
+    assert report.spans[outlier].language == "cy"
+    others = [s.language for i, s in enumerate(report.spans) if i != outlier]
+    assert set(others) == {"en"}
+    assert report.dominant_language == "en"
 
 
 def test_analyze_audio_empty_pcm_uses_allowed_language():
