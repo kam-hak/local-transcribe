@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Hold `transcribe-cpp` below 0.5. A fresh install resolved 0.6.0, which has not yet passed the `metal` tests.
+- Offline tests now cover the privacy rules, the CLI pipeline, the local ASR glue and the language analyzer, and they run with no access to your `.env` files or the network.
+
 ## 0.1.0 (2026-11-08)
 
 Initial 0.1.0 pre-release.
