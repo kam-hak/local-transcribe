@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "local-transcribe"
-version = "0.1.0"
-description = "Local-first audio transcription CLI for Apple Silicon: VAD, language ID, ASR, diarization and chunking on Metal"
+version = "0.2.0"
+description = "Transcribe recordings on an Apple silicon Mac without uploading them"
 readme = "README.md"
 license = {text = "MIT"}
 authors = [{name = "Kamran Hakiman"}]

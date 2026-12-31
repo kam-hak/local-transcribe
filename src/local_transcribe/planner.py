@@ -159,7 +159,7 @@ def _route_local(langs: frozenset[str]) -> str:
 
 
 def _assess(
-    report: AcousticReport, cfg: TranscribeConfig
+    report: AcousticReport, cfg: TranscribeConfig, cloud_available: bool
 ) -> tuple[str, bool, tuple[str, ...]]:
     """Return (local model, cloud_recommended, reasons). The first reason sums up; the rest are warnings."""
     named = frozenset(normalize_lang_code(code) for code in cfg.allowed_langs or ())
@@ -201,7 +201,7 @@ def _assess(
         else:
             continue
         flagged = True
-    if flagged:
+    if flagged and cloud_available and cfg.engine == "auto":
         reasons.append("Consider the cloud engine (ElevenLabs Scribe v2)")
     return model, flagged, tuple(reasons)
 
@@ -210,7 +210,7 @@ def make_plan(
     report: AcousticReport, cfg: TranscribeConfig, cloud_available: bool = False
 ) -> Plan:
     """Choose engine and models for a report. `auto` always plans local; the CLI may flip it."""
-    model, cloud_recommended, reasons = _assess(report, cfg)
+    model, cloud_recommended, reasons = _assess(report, cfg, cloud_available)
     if cfg.engine == "cloud":
         reasons = ("Engine set to cloud (ElevenLabs Scribe v2)",) + reasons
         if not cloud_available:
@@ -225,8 +225,6 @@ def make_plan(
             dominant_language=report.dominant_language,
         )
 
-    if cloud_recommended and not cloud_available:
-        reasons += ("Cloud engine not available; staying local",)
     return Plan(
         engine="local",
         asr_model=model,

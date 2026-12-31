@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -48,6 +49,13 @@ def test_stdout_carries_only_jsonl(sample15s):
     assert "Receipt" in proc.stderr
     assert "Segmentation:" in proc.stderr
     assert not Path(str(sample15s) + ".transcript.jsonl").exists()
+
+
+def test_version(capsys):
+    with pytest.raises(SystemExit) as stop:
+        cli.main(["--version"])
+    assert stop.value.code == 0
+    assert capsys.readouterr().out.strip() == version("local-transcribe")
 
 
 def test_missing_input_exits_2(tmp_path):
@@ -128,6 +136,7 @@ def test_confirm_batch_non_interactive_stays_local():
 
 
 def test_confirm_batch_restrict_replans_without_reanalysis(monkeypatch):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-key")
     answers = iter(["r", "en"])
     monkeypatch.setattr(cli, "ask", lambda prompt: next(answers))
     item = _long_tail_item()

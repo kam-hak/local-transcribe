@@ -23,6 +23,7 @@ from local_transcribe.engine import transcribe_cpp
 from local_transcribe.models import ModelCache
 from local_transcribe.planner import CLOUD_ASR_MODEL, only_language
 from local_transcribe.segment import (
+    end_with_speech,
     join_tokens,
     segment_words,
     speaker_label,
@@ -333,6 +334,7 @@ def execute_plan(
             raw_words, res_text = _transcribe_local(
                 asr_model, pcm, report, cfg, _asr_kwargs(asr_model, report, cfg)
             )
+            raw_words = end_with_speech(raw_words, report.speech)
             if cfg.diarize and plan.diarizer_model:
                 speaker_turns = _diarize(cache.get(plan.diarizer_model), pcm)
         asr_model_id = plan.asr_model

@@ -18,9 +18,8 @@ from local_transcribe import cli
 from local_transcribe.planner import make_plan
 from local_transcribe.types import TranscribeConfig
 
-# What the user types at each prompt, in order. Each script ends the prompt loop: "c" with
-# no key re-prompts, so it continues with "" (stay local); "r" asks for languages next.
-ANSWER_SCRIPTS = {"": [""], "c": ["c", ""], "r": ["r", "en"]}
+# What the user types at each prompt, in order. "r" asks for languages next.
+ANSWER_SCRIPTS = {"": [""], "c": ["c"], "r": ["r", "en"]}
 
 ENGINES = ("auto", "local", "cloud")
 MATRIX = list(
@@ -43,8 +42,8 @@ def expected_upload(engine, key, flagged, tty, yes, answer) -> bool:
     return engine == "auto" and not yes and tty and flagged and answer == "c"
 
 
-def expected_prompt(engine, flagged, tty, yes) -> bool:
-    return engine == "auto" and flagged and tty and not yes
+def expected_prompt(engine, key, flagged, tty, yes) -> bool:
+    return engine == "auto" and key and flagged and tty and not yes
 
 
 class ScriptedStdin:
@@ -104,8 +103,19 @@ def test_audio_leaves_the_machine_only_when_the_readme_says(
     # Every file that did not upload was transcribed locally, so no cell passes vacuously.
     local_runs = len(offline_pipeline.model.calls)
     assert local_runs == (0 if usage_error or expected_upload(*cell) else 1)
-    assert (stdin.reads > 0) == expected_prompt(engine, flagged, tty, yes)
+    assert (stdin.reads > 0) == expected_prompt(engine, key, flagged, tty, yes)
     assert code == (cli.EXIT_USAGE if usage_error else cli.EXIT_OK)
+
+
+@pytest.mark.parametrize(
+    "engine, key, said",
+    [("auto", True, True), ("auto", False, False), ("local", True, False)],
+)
+def test_the_cloud_is_mentioned_only_when_it_could_be_used(engine, key, said):
+    cfg = TranscribeConfig(engine=engine)
+    plan = make_plan(speech_report(SWAHILI), cfg, cloud_available=key)
+    assert any("cloud" in reason for reason in plan.reasons) == said
+    assert any("published error rate" in reason for reason in plan.reasons)
 
 
 @pytest.mark.parametrize("engine", ["auto", "local"])
