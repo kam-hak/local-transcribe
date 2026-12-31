@@ -15,8 +15,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from local_transcribe.planner import make_plan, renormalize_report, with_cloud_engine
-from local_transcribe.segment import rechunk_jsonl_payload
+from local_transcribe.planner import (
+    is_unclear,
+    make_plan,
+    renormalize_report,
+    with_cloud_engine,
+)
+from local_transcribe.segment import rechunk_jsonl_payload, wordless_spans
 from local_transcribe.types import (
     AcousticReport,
     Plan,
@@ -130,10 +135,15 @@ def fmt_duration(ms: int) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
-def fmt_langs(lang_shares: Sequence[tuple[str, float]], dominant: str) -> str:
+def fmt_langs(
+    lang_shares: Sequence[tuple[str, float]], dominant: str, unclear: float = 0.0
+) -> str:
     if not lang_shares:
         return f"{dominant} (low confidence)"
-    return ", ".join(f"{code}: {share * 100:.1f}%" for code, share in lang_shares)
+    parts = [f"{code}: {share * 100:.1f}%" for code, share in lang_shares]
+    if unclear >= 0.01:
+        parts.append(f"unclear: {unclear * 100:.1f}%")
+    return ", ".join(parts)
 
 
 def diarizer_label(plan: Plan, cfg: TranscribeConfig) -> str:
@@ -166,7 +176,11 @@ def print_plan_table(items: Sequence[PlannedFile], cfg: TranscribeConfig) -> Non
         row += [
             fmt_duration(item.report.duration_ms),
             fmt_duration(item.report.speech_ms),
-            fmt_langs(item.report.lang_shares, item.report.dominant_language),
+            fmt_langs(
+                item.report.lang_shares,
+                item.report.dominant_language,
+                item.report.unclear_share,
+            ),
             f"{item.plan.engine}: {item.plan.asr_model}",
             diarizer_label(item.plan, cfg),
         ]
@@ -182,7 +196,7 @@ def print_plan_table(items: Sequence[PlannedFile], cfg: TranscribeConfig) -> Non
     for row in rows:
         eprint(line(row))
     for item in items:
-        if item.plan.cloud_recommended:
+        if item.plan.cloud_recommended or is_unclear(item.report):
             eprint(f"! {item.label}:")
             for reason in item.plan.reasons[1:]:
                 eprint(f"    {reason}")
@@ -218,7 +232,9 @@ def confirm_batch(
         if not flagged:
             return cfg
         cloud_note = "" if cloud_available() else " (ELEVENLABS_API_KEY not set)"
-        eprint(f"{len(flagged)} file(s) flagged: local model WER may exceed 5%.")
+        eprint(
+            f"{len(flagged)} file(s) flagged: published error rate above 5%, or none."
+        )
         eprint("  [L] Continue with local model (default)")
         eprint(
             f"  [c] Switch flagged files to cloud (ElevenLabs Scribe v2){cloud_note}"
@@ -400,6 +416,11 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
         eprint(f"✓ {item.path} -> {dest if dest is not None else '<stdout>'}")
         for line in describe_result(result):
             eprint(f"    {line}")
+        if lost := wordless_spans(result.words, item.report.spans):
+            seconds = sum(s.end_ms - s.start_ms for s in lost) / 1000
+            places = ", ".join(fmt_duration(s.start_ms) for s in lost[:5])
+            more = ", ..." if len(lost) > 5 else ""
+            eprint(f"    ! No words for {seconds:.0f}s of speech, at {places}{more}")
         eprint(f"    Elapsed:       {result.provenance.elapsed_ms / 1000:.1f}s")
     for path, error in failed:
         eprint(f"✗ {path}: {error}")

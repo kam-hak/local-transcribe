@@ -163,12 +163,13 @@ def analyze_audio(
         )
 
     speech_ms = sum(s.end_ms - s.start_ms for s in spans)
-    shares, dominant = summarize_languages(spans, speech_ms)
+    shares, dominant, unclear = summarize_languages(spans, speech_ms)
     raw = AcousticReport(
         duration_ms=duration_ms,
         speech_ms=speech_ms,
         spans=tuple(spans),
         lang_shares=shares,
         dominant_language=dominant,
+        unclear_share=unclear,
     )
     return renormalize_report(raw, cfg.allowed_langs)

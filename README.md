@@ -1,15 +1,15 @@
 # local-transcribe
 
-Local-first audio transcription for Apple silicon Macs. 
+Transcribes recordings on an Apple silicon Mac, without sending them anywhere.
 
-A CLI-tool that includes voice activity detection, language identification, speaker diarization, and semantic chunking. All data remains local and on-device through Metal (`transcribe.cpp`). The output is a `.transcript.jsonl` files.
+It works out which languages are in a recording, picks a speech model that handles them, and shows that model's published error rate before it starts. It can label speakers, and it handles recordings that switch between languages. Each recording becomes one `.transcript.jsonl` file.
 
 ## Privacy and sensitive recordings
 
 > [!WARNING]
 > Local transcription runs entirely on your Mac and never sends audio over the network. This covers `--engine local` and the default `--engine auto`, unless you accept the cloud prompt.
 >
-> ElevenLabs Scribe v2 (`--engine cloud`) is an optional cloud fallback for languages where open local models have a word error rate above 5%. **ElevenLabs is not private.** When you select the cloud engine, `local-transcribe` uploads the audio file to ElevenLabs servers at `https://api.elevenlabs.io/v1/speech-to-text`.
+> ElevenLabs Scribe v2 (`--engine cloud`) is an optional cloud engine, offered when the local model's published error rate is above 5%. **ElevenLabs is not private.** When you select the cloud engine, `local-transcribe` uploads the audio file to ElevenLabs servers at `https://api.elevenlabs.io/v1/speech-to-text`.
 >
 > Do not pass `--engine cloud` or accept the interactive cloud prompt for confidential, regulated, or sensitive recordings unless your organization authorizes cloud processing. For sensitive data, pass `--engine local`. Running with `-y` and `--engine auto` also never uploads, because `-y` skips the prompt and keeps every file local.
 
@@ -51,39 +51,45 @@ If a variable is set in more than one place, the shell environment wins, then th
 `local-transcribe` calls ElevenLabs only when you pass `--engine cloud` or choose `[c]` at an interactive prompt.
 
 
-## Features
+## How it works
 
-- **Local-first by default.** Every stage runs offline on the Apple Silicon GPU. The cloud engine runs only when you pass `--engine cloud` or accept an interactive prompt.
+- **Local unless you say otherwise.** After the models are downloaded, every stage runs offline on the GPU. The cloud engine runs only when you pass `--engine cloud` or accept an interactive prompt.
 - **Language auto-detection or explicit `--langs`.**
-  - **Auto-detect (default)** samples speech windows with Silero VAD + VoxLingua107 (`p >= 0.65`) and keeps languages above a **15% share** (20% on clips under 150s) to filter out false-positive noise.
+  - **Auto-detect (default)** samples speech windows with Silero VAD + VoxLingua107 (`p >= 0.65`) and keeps languages above a **15% share** (20% on clips under 150s) to filter out false positives. The plan shows how much speech is left over as `unclear`.
   - **Explicit (`-l en` or `-l en,es`)** restricts detection to the listed languages with a **5% threshold**.
-- **Automatic model routing.** Selects the highest-accuracy local GGUF model for the detected language set:
+- **A model for the languages found.**
 
-  | Languages detected | Local model |
-  | --- | --- |
-  | English only | Parakeet Unified En |
-  | 25 European languages (including English) | Parakeet TDT v3 |
-  | Chinese, Cantonese, Japanese, Korean, Thai, Vietnamese, Indonesian, Malay, Filipino, Arabic, Hindi, Turkish, Persian | Qwen3-ASR |
-  | Any other language or unsupported mix | Whisper Large v3 Turbo (flags file if expected WER > 5%) |
+  | Languages | Local model | Times |
+  | --- | --- | --- |
+  | English | Parakeet Unified En | each word |
+  | 24 other European languages, alone or mixed with English | Parakeet TDT v3, or Whisper where its published error rate is more than 2 points lower (such as Greek or Swedish) | each word, or each passage with Whisper |
+  | Anything else | Whisper Large v3 Turbo | each passage |
 
+  Whisper gives a start and end for each passage, and the tool spreads them evenly over its words. Treat word times and speaker labels from Whisper as approximate.
+- **Mixed recordings.** When a recording has more than one language, each stretch of speech between silences is transcribed on its own. Given the whole recording at once, these models drop or translate sentences.
+- **Published error rates.** `--plan` flags a language when the chosen model gets more than 5% of its words wrong on [FLEURS](https://huggingface.co/datasets/google/fleurs), a test set of read speech, or when no figure exists. Most languages are flagged: German is at 5.2%, Polish at 7.4% and Persian at 31%. The figures come from [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/tree/v0.4.1/docs/models). Expect more errors in conversation and noise.
 - **Speaker diarization (`-d`).** Labels words by speaker (`A`, `B`, `C`, ...) using NVIDIA Sortformer 4spk v2.1 locally or Scribe v2 in the cloud.
-- **Semantic chunking.** Groups tokens into sentences and ~300-character paragraph chunks with script-aware spacing, silence re-anchoring, and pause-aware punctuation boundaries. Run `local-transcribe rechunk` to re-segment existing `.transcript.jsonl` files in place.
-
-- **Dry run through `plan`**
-
-The plan flag (`--plan`) performs a dry run, stating the audio duration, speech duration, language(s) detected, ASR model expected, and diarizer. 
+- **Paragraphs.** Words are grouped into sentences and into paragraphs of about 300 characters, using punctuation, pauses and speaker changes. Run `local-transcribe rechunk` to regroup an existing transcript.
+- **Dry run.** `--plan` shows the languages, the model and any warning, and transcribes nothing.
 
 ```console
 $ local-transcribe --plan -d interview.wav
 Analyzing interview.wav ...
 
 Pre-flight plan
-File           Duration  Speech  Languages  Engine / ASR model                         Diarizer
--------------  --------  ------  ---------  -----------------------------------------  ----------
-interview.wav  00:15     00:11   en: 83.0%  local: parakeet-unified-en-0.6b-Q8_0.gguf  Sortformer
+File           Duration  Speech  Languages             Engine / ASR model                       Diarizer
+-------------  --------  ------  --------------------  ---------------------------------------  ----------
+interview.wav  00:25     00:22   en: 60.4%, ja: 39.6%  local: whisper-large-v3-turbo-Q8_0.gguf  Sortformer
 ```
 
-Without `--plan`, the CLI writes the transcript next to the input as `interview.wav.transcript.jsonl` and prints a receipt on `stderr` that lists every step that produced it.
+Without `--plan`, the CLI writes the transcript next to the input as `interview.wav.transcript.jsonl` and prints a receipt on `stderr` that lists every step that produced it. The receipt also names stretches of speech that ended up with no words.
+
+## Known limits
+
+- **Language detection makes mistakes on short speech.** In our tests it read short Spanish clips as Galician and Catalan. The words still came out in Spanish, but the model, the warning and the language label were wrong. If you know the languages, name them: `-l en,es`.
+- **Languages that switch within a sentence**, with no pause between them, are not separated.
+- **Whisper can invent a sentence** where the speech is unclear. Check passages that matter against the recording.
+- **Accuracy has not been measured here.** The tests use synthetic voices. The error rates are the engine author's.
 
 ## Models
 
@@ -93,7 +99,6 @@ The CLI runs GGUF conversions of these models from [handy-computer on Hugging Fa
 | --- | --- | --- | --- | --- |
 | Parakeet Unified En 0.6B | [`nvidia/parakeet-unified-en-0.6b`](https://huggingface.co/nvidia/parakeet-unified-en-0.6b) | Apr 2026 | NVIDIA Open Model License | Unified FastConformer RNN-T for English. Offline WER averages 5.9% across the eight Hugging Face Open ASR Leaderboard datasets, and is 1.63% on LibriSpeech test-clean. |
 | Parakeet TDT 0.6B v3 | [`nvidia/parakeet-tdt-0.6b-v3`](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) | Aug 2025 | CC-BY-4.0 | Transcribes 25 European languages and detects the language itself. |
-| Qwen3-ASR 0.6B | [`Qwen/Qwen3-ASR-0.6B`](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) | Jan 2026 | Apache-2.0 | Language ID and ASR for 30 languages and 22 Chinese dialects, across Asian, Middle Eastern, and European languages. GGUF: [`handy-computer/Qwen3-ASR-0.6B-gguf`](https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf). |
 | Whisper Large v3 Turbo | [`openai/whisper-large-v3-turbo`](https://huggingface.co/openai/whisper-large-v3-turbo) | Oct 2024 | MIT | An 809M-parameter Whisper Large v3 with the decoder cut from 32 layers to 4. Error rates vary widely by language, and long-tail languages are much less accurate than English. |
 | Sortformer 4spk v2.1 | [`nvidia/diar_streaming_sortformer_4spk-v2.1`](https://huggingface.co/nvidia/diar_streaming_sortformer_4spk-v2.1) | Oct 2025 | NVIDIA Open Model License | Streaming speaker diarization for up to four speakers. |
 | VoxLingua107 ECAPA-TDNN | [`speechbrain/lang-id-voxlingua107-ecapa`](https://huggingface.co/speechbrain/lang-id-voxlingua107-ecapa) | 2021 | Apache-2.0 | Spoken language identification for 107 languages, with a 6.7% error rate on the VoxLingua107 development set. |
@@ -189,13 +194,13 @@ uv venv --python 3.12
 source .venv/bin/activate
 uv pip install -e ".[dev]"
 ruff check . && ruff format --check .
-pytest -m "not metal"
+pytest -m "not metal and not online"
 pytest
 ```
 
-`pytest -m "not metal"` runs the unit tests on any platform, and CI runs the same command. A plain `pytest` also runs the `metal` tests, which need the GGUF models and `ffmpeg`. The `metal` tests synthesize a 15-second English clip with macOS `say`. To test against your own recording instead, set `LOCAL_TRANSCRIBE_SAMPLE_AUDIO` to its path.
+The first `pytest` command runs the unit tests on any platform. A plain `pytest` also runs the `metal` tests, which need the GGUF models and `ffmpeg`, and the `online` test, which asks Hugging Face whether every model address still answers. CI runs everything except the `metal` tests, and repeats the `online` test each week. The `metal` tests synthesize a 15-second English clip with macOS `say`. To test against your own recording instead, set `LOCAL_TRANSCRIBE_SAMPLE_AUDIO` to its path.
 
-Every test runs with a throwaway `HOME` and working directory, no `ELEVENLABS_*` variables and the network blocked, so an API key in your `.env` never reaches the tests and no test can upload audio.
+Every test runs with a throwaway `HOME` and working directory, no `ELEVENLABS_*` variables and uploads blocked, so an API key in your `.env` never reaches the tests and no test can upload audio.
 
 ## License
 

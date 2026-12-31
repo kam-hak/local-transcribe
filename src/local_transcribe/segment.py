@@ -16,6 +16,7 @@ STANDALONE_PUNCT = frozenset("။၊.,?!;:")
 SPACE_AFTER_CHARS = frozenset("။၊")
 MID_THOUGHT_ENDINGS = (",", "--", "-", "...")
 CLAMPED_TOKEN_MS = 400
+MAX_MS_PER_CHAR = 500
 MAX_SPEAKER_GAP_MS = 5000
 
 
@@ -78,11 +79,15 @@ def _is_sterm(text: str) -> bool:
 def clamp_words(
     words: Sequence[Word], max_token_duration_ms: int = 2000
 ) -> tuple[Word, ...]:
-    """Re-anchor tokens the ASR stretched across prior silence to their final 400ms."""
+    """Re-anchor tokens the ASR stretched across prior silence to their final 400ms.
+
+    A long token is only stretched if its text is too short to fill the time. In Japanese
+    or Thai one token can be a whole sentence.
+    """
     out = []
     for w in words:
         start, end = w.start, max(w.start, w.end)
-        if end - start > max_token_duration_ms:
+        if end - start > max(max_token_duration_ms, MAX_MS_PER_CHAR * len(w.text)):
             start = end - CLAMPED_TOKEN_MS
         out.append(
             w if (start, end) == (w.start, w.end) else replace(w, start=start, end=end)
@@ -332,6 +337,16 @@ def segment_words(
             turns.append([cl])
     utterances = tuple(_merge_clauses(t) for t in turns)
     return out_words, utterances, chunks
+
+
+def wordless_spans(
+    words: Sequence[Word], speech_spans: Sequence[SpeechSpan]
+) -> tuple[SpeechSpan, ...]:
+    """Stretches of speech in which the transcript has no word."""
+    index = _IntervalIndex([(w.start, max(w.start + 1, w.end)) for w in words])
+    return tuple(
+        s for s in speech_spans if index.best(s.start_ms, s.end_ms, -1) is None
+    )
 
 
 def rechunk_jsonl_payload(payload: dict, **kwargs) -> dict:
