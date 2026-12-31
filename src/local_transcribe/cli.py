@@ -15,13 +15,8 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from local_transcribe.planner import (
-    is_unclear,
-    make_plan,
-    renormalize_report,
-    with_cloud_engine,
-)
-from local_transcribe.segment import rechunk_jsonl_payload, wordless_spans
+from local_transcribe.planner import make_plan, renormalize_report, with_cloud_engine
+from local_transcribe.segment import rechunk_jsonl_payload
 from local_transcribe.types import (
     AcousticReport,
     Plan,
@@ -138,12 +133,10 @@ def fmt_duration(ms: int) -> str:
 def fmt_langs(
     lang_shares: Sequence[tuple[str, float]], dominant: str, unclear: float = 0.0
 ) -> str:
-    if not lang_shares:
-        return f"{dominant} (low confidence)"
     parts = [f"{code}: {share * 100:.1f}%" for code, share in lang_shares]
-    if unclear >= 0.01:
+    if unclear >= 0.01 and parts:
         parts.append(f"unclear: {unclear * 100:.1f}%")
-    return ", ".join(parts)
+    return ", ".join(parts) or f"{dominant} (low confidence)"
 
 
 def diarizer_label(plan: Plan, cfg: TranscribeConfig) -> str:
@@ -177,7 +170,7 @@ def print_plan_table(items: Sequence[PlannedFile], cfg: TranscribeConfig) -> Non
             fmt_duration(item.report.duration_ms),
             fmt_duration(item.report.speech_ms),
             fmt_langs(
-                item.report.lang_shares,
+                item.report.lang_shares + item.report.minor_shares,
                 item.report.dominant_language,
                 item.report.unclear_share,
             ),
@@ -196,9 +189,10 @@ def print_plan_table(items: Sequence[PlannedFile], cfg: TranscribeConfig) -> Non
     for row in rows:
         eprint(line(row))
     for item in items:
-        if item.plan.cloud_recommended or is_unclear(item.report):
+        warnings = item.plan.reasons[1:]
+        if warnings and (item.plan.engine == "local" or item.plan.cloud_recommended):
             eprint(f"! {item.label}:")
-            for reason in item.plan.reasons[1:]:
+            for reason in warnings:
                 eprint(f"    {reason}")
     eprint("")
 
@@ -321,7 +315,7 @@ def describe_result(result: TranscriptResult) -> list[str]:
     vocab = f"{prov.vocab_count} terms"
     if prov.vocab_sha256:
         vocab += f" (sha256: {prov.vocab_sha256[:12]})"
-    return [
+    lines = [
         f"Audio prep:    {prov.audio_prep}, {fmt_duration(result.duration_ms)}",
         f"Languages:     {langs} (filter: {lang_filter})",
         f"Engine:        {prov.engine}: {prov.asr_model}",
@@ -332,6 +326,16 @@ def describe_result(result: TranscriptResult) -> list[str]:
             f"{len(result.utterances)} utterances, {len(result.words)} words"
         ),
     ]
+    if result.no_speech:
+        lines.append("! No speech found")
+    if result.wordless:
+        seconds = sum(end - start for start, end in result.wordless) / 1000
+        places = ", ".join(fmt_duration(start) for start, _ in result.wordless[:5])
+        more = ", ..." if len(result.wordless) > 5 else ""
+        lines.append(
+            f"! Few or no words for {seconds:.0f}s of speech, at {places}{more}"
+        )
+    return lines
 
 
 def _resolve_destinations(
@@ -416,11 +420,6 @@ def cmd_transcribe(args: argparse.Namespace) -> int:
         eprint(f"✓ {item.path} -> {dest if dest is not None else '<stdout>'}")
         for line in describe_result(result):
             eprint(f"    {line}")
-        if lost := wordless_spans(result.words, item.report.spans):
-            seconds = sum(s.end_ms - s.start_ms for s in lost) / 1000
-            places = ", ".join(fmt_duration(s.start_ms) for s in lost[:5])
-            more = ", ..." if len(lost) > 5 else ""
-            eprint(f"    ! No words for {seconds:.0f}s of speech, at {places}{more}")
         eprint(f"    Elapsed:       {result.provenance.elapsed_ms / 1000:.1f}s")
     for path, error in failed:
         eprint(f"✗ {path}: {error}")

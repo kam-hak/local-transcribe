@@ -1,21 +1,35 @@
 """`transcribe_cpp`, imported without its start-up log.
 
 The engine writes about 50 lines to stderr while it is being imported, before its own
-`set_log_callback` can be reached.
+`set_log_callback` can be reached. Other threads lose what they write to stderr meanwhile.
 """
 
+import contextlib
 import os
 import sys
+from collections.abc import Iterator
 
-sys.stderr.flush()
-_stderr = os.dup(2)
-_devnull = os.open(os.devnull, os.O_WRONLY)
-os.dup2(_devnull, 2)
-try:
+
+@contextlib.contextmanager
+def _quiet_stderr() -> Iterator[None]:
+    try:
+        saved = os.dup(2)
+    except OSError:  # stderr is closed, so there is nothing to keep quiet
+        yield
+        return
+    if sys.stderr is not None:
+        sys.stderr.flush()
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    try:
+        yield
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+
+
+with _quiet_stderr():
     import transcribe_cpp
-finally:
-    os.dup2(_stderr, 2)
-    os.close(_devnull)
-    os.close(_stderr)
 
 __all__ = ["transcribe_cpp"]

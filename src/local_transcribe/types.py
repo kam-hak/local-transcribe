@@ -69,6 +69,17 @@ _ISO639_2_3_TO_1 = {
     "lav": "lv",
     "lit": "lt",
     "mlt": "mt",
+    # Other names for the same languages, used by the language detector or by Whisper.
+    "iw": "he",
+    "heb": "he",
+    "jw": "jv",
+    "jav": "jv",
+    "tl": "fil",
+    "nb": "no",
+    "nn": "no",
+    "nor": "no",
+    "nob": "no",
+    "nno": "no",
 }
 
 
@@ -103,7 +114,13 @@ class AcousticReport:
     spans: tuple[SpeechSpan, ...]
     lang_shares: tuple[tuple[str, float], ...]
     dominant_language: str
-    unclear_share: float = 0.0  # speech in no language of `lang_shares`
+    # Languages heard clearly, but for less time than `lang_shares` asks for.
+    minor_shares: tuple[tuple[str, float], ...] = ()
+    unclear_share: float = 0.0
+    # Every stretch the voice detector found. `spans` joins and drops the short ones.
+    speech: tuple[tuple[int, int], ...] = ()
+    # The language heard instead, when most speech is in none of the named ones.
+    heard_instead: str | None = None
 
 
 @dataclass(frozen=True)
@@ -201,6 +218,8 @@ class TranscriptResult:
     dominant_language: str
     duration_ms: int
     provenance: Provenance
+    no_speech: bool = False
+    wordless: tuple[tuple[int, int], ...] = ()
 
     def to_jsonl_dict(
         self, source_file: Path | str, file_size_bytes: int, mime_type: str

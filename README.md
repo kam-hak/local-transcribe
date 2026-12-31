@@ -54,9 +54,7 @@ If a variable is set in more than one place, the shell environment wins, then th
 ## How it works
 
 - **Local unless you say otherwise.** After the models are downloaded, every stage runs offline on the GPU. The cloud engine runs only when you pass `--engine cloud` or accept an interactive prompt.
-- **Language auto-detection or explicit `--langs`.**
-  - **Auto-detect (default)** samples speech windows with Silero VAD + VoxLingua107 (`p >= 0.65`) and keeps languages above a **15% share** (20% on clips under 150s) to filter out false positives. The plan shows how much speech is left over as `unclear`.
-  - **Explicit (`-l en` or `-l en,es`)** restricts detection to the listed languages with a **5% threshold**.
+- **Languages, found or named.** Every stretch of speech is checked with VoxLingua107. A language counts when it covers 15% of the speech (20% on clips under 150 seconds). The plan also shows smaller shares, and speech that was `unclear`. When you name the languages with `-l en,es`, only those are considered, and the model is one that covers them all.
 - **A model for the languages found.**
 
   | Languages | Local model | Times |
@@ -66,7 +64,7 @@ If a variable is set in more than one place, the shell environment wins, then th
   | Anything else | Whisper Large v3 Turbo | each passage |
 
   Whisper gives a start and end for each passage, and the tool spreads them evenly over its words. Treat word times and speaker labels from Whisper as approximate.
-- **Mixed recordings.** When a recording has more than one language, each stretch of speech between silences is transcribed on its own. Given the whole recording at once, these models drop or translate sentences.
+- **Mixed recordings.** When a recording has more than one language, or you name more than one, it is cut at every silence and each piece is transcribed on its own. Given the whole recording at once, these models drop or translate sentences.
 - **Published error rates.** `--plan` flags a language when the chosen model gets more than 5% of its words wrong on [FLEURS](https://huggingface.co/datasets/google/fleurs), a test set of read speech, or when no figure exists. Most languages are flagged: German is at 5.2%, Polish at 7.4% and Persian at 31%. The figures come from [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp/tree/v0.4.1/docs/models). Expect more errors in conversation and noise.
 - **Speaker diarization (`-d`).** Labels words by speaker (`A`, `B`, `C`, ...) using NVIDIA Sortformer 4spk v2.1 locally or Scribe v2 in the cloud.
 - **Paragraphs.** Words are grouped into sentences and into paragraphs of about 300 characters, using punctuation, pauses and speaker changes. Run `local-transcribe rechunk` to regroup an existing transcript.
@@ -82,14 +80,14 @@ File           Duration  Speech  Languages             Engine / ASR model       
 interview.wav  00:25     00:22   en: 60.4%, ja: 39.6%  local: whisper-large-v3-turbo-Q8_0.gguf  Sortformer
 ```
 
-Without `--plan`, the CLI writes the transcript next to the input as `interview.wav.transcript.jsonl` and prints a receipt on `stderr` that lists every step that produced it. The receipt also names stretches of speech that ended up with no words.
+Without `--plan`, the CLI writes the transcript next to the input as `interview.wav.transcript.jsonl` and prints a receipt on `stderr` that lists every step that produced it. The receipt also names stretches of speech of a second or more that ended up with few or no words.
 
 ## Known limits
 
-- **Language detection makes mistakes on short speech.** In our tests it read short Spanish clips as Galician and Catalan. The words still came out in Spanish, but the model, the warning and the language label were wrong. If you know the languages, name them: `-l en,es`.
-- **Languages that switch within a sentence**, with no pause between them, are not separated.
-- **Whisper can invent a sentence** where the speech is unclear. Check passages that matter against the recording.
-- **Accuracy has not been measured here.** The tests use synthetic voices. The error rates are the engine author's.
+- **Name the languages if you know them.** Detection makes mistakes. It often reads Spanish as Galician or Catalan. The words usually still come out in Spanish, but the model, the warnings and the language labels are then wrong, and one-word replies suffer: in a made-up recording of 100 English and Spanish sentences, each followed by a one-word reply, 95 replies came back with `-l en,es` and 81 without.
+- **Quick changes of language.** With a third of a second between turns, sentences came back complete. With less, some were lost. A change within a sentence is not separated.
+- **Invented text.** Whisper can invent a sentence where speech is unclear, or over music. If you name a language that is not spoken, the whole transcript can be invented. The plan warns when the speech sounds like something else.
+- **Accuracy has not been measured here.** These tests used synthetic voices. The error rates are the engine author's.
 
 ## Models
 
@@ -148,7 +146,7 @@ local-transcribe rechunk [-o OUTPUT] FILE.jsonl [FILE.jsonl ...]
 | `-d`, `--diarize` | Label words by speaker. |
 | `-l`, `--langs` | Comma-separated ISO 639-1 codes, such as `en,es`. Language ID considers only these languages. Without this option, the CLI detects languages automatically. |
 | `--engine` | `auto` (default), `local`, or `cloud`. `auto` plans local and asks before it switches flagged files to the cloud. |
-| `--vocab` | A file with one term per line. Lines that start with `#` are comments. Local models that support vocabulary receive every term. Scribe v2 receives the first 100 terms as keyterms. |
+| `--vocab` | A file with one term per line. Lines that start with `#` are comments. Only Whisper and Scribe v2 use it, and the plan says when it has no effect. Scribe v2 receives the first 100 terms as keyterms. |
 | `--plan` | Print the pre-flight plan and exit without transcribing. |
 | `-y`, `--yes` | Never prompt. Files flagged for the cloud stay local. |
 

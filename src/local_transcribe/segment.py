@@ -15,8 +15,14 @@ ATTACH_CHARS = frozenset("၊,;:)]}")
 STANDALONE_PUNCT = frozenset("။၊.,?!;:")
 SPACE_AFTER_CHARS = frozenset("။၊")
 MID_THOUGHT_ENDINGS = (",", "--", "-", "...")
+CLOSING_MARKS = STERM_CHARS | frozenset(",;:၊")
+MAX_WORD_MS = 2000
 CLAMPED_TOKEN_MS = 400
-MAX_MS_PER_CHAR = 500
+# A digit or a character of a script without spaces can be a whole spoken word.
+MAX_MS_PER_CHAR = 200
+MAX_MS_PER_WORDLIKE_CHAR = 500
+MIN_WORDLESS_MS = 1000
+MAX_WORD_GAP_MS = 1000
 MAX_SPEAKER_GAP_MS = 5000
 
 
@@ -76,19 +82,29 @@ def _is_sterm(text: str) -> bool:
     return bool(s) and s[-1] in STERM_CHARS
 
 
-def clamp_words(
-    words: Sequence[Word], max_token_duration_ms: int = 2000
-) -> tuple[Word, ...]:
-    """Re-anchor tokens the ASR stretched across prior silence to their final 400ms.
+def _longest_ms(text: str) -> int:
+    """How long it could take to say `text` slowly."""
+    wordlike = sum(ch.isdigit() or _is_scriptio_continua(ch) for ch in text)
+    return max(
+        MAX_WORD_MS,
+        wordlike * MAX_MS_PER_WORDLIKE_CHAR + (len(text) - wordlike) * MAX_MS_PER_CHAR,
+    )
 
-    A long token is only stretched if its text is too short to fill the time. In Japanese
-    or Thai one token can be a whole sentence.
+
+def clamp_words(words: Sequence[Word]) -> tuple[Word, ...]:
+    """Shorten words that the model stretched over a silence.
+
+    A word with closing punctuation was stretched forward, because the model writes the mark
+    only when speech resumes. Any other word was stretched back over the silence before it.
     """
     out = []
     for w in words:
         start, end = w.start, max(w.start, w.end)
-        if end - start > max(max_token_duration_ms, MAX_MS_PER_CHAR * len(w.text)):
-            start = end - CLAMPED_TOKEN_MS
+        if end - start > _longest_ms(w.text):
+            if w.text.rstrip(TRAILING_QUOTES)[-1:] in CLOSING_MARKS:
+                end = start + CLAMPED_TOKEN_MS
+            else:
+                start = end - CLAMPED_TOKEN_MS
         out.append(
             w if (start, end) == (w.start, w.end) else replace(w, start=start, end=end)
         )
@@ -339,14 +355,33 @@ def segment_words(
     return out_words, utterances, chunks
 
 
-def wordless_spans(
-    words: Sequence[Word], speech_spans: Sequence[SpeechSpan]
-) -> tuple[SpeechSpan, ...]:
-    """Stretches of speech in which the transcript has no word."""
-    index = _IntervalIndex([(w.start, max(w.start + 1, w.end)) for w in words])
-    return tuple(
-        s for s in speech_spans if index.best(s.start_ms, s.end_ms, -1) is None
-    )
+def wordless_speech(
+    words: Sequence[Word], speech: Sequence[tuple[int, int]]
+) -> tuple[tuple[int, int], ...]:
+    """Stretches of speech that the transcript covers less than half of.
+
+    Words less than `MAX_WORD_GAP_MS` apart count as one run, because Parakeet gives the
+    moment of a word and hardly any length.
+    """
+    runs: list[list[int]] = []
+    for w in clamp_words(words):
+        if runs and w.start - runs[-1][1] < MAX_WORD_GAP_MS:
+            runs[-1][1] = max(runs[-1][1], w.end)
+        else:
+            runs.append([w.start, w.end])
+    out = []
+    first = 0
+    for start, end in speech:
+        while first < len(runs) and runs[first][1] <= start:
+            first += 1
+        covered = 0
+        for a, b in runs[first:]:
+            if a >= end:
+                break
+            covered += min(b, end) - max(a, start)
+        if end - start >= MIN_WORDLESS_MS and 2 * covered < end - start:
+            out.append((start, end))
+    return tuple(out)
 
 
 def rechunk_jsonl_payload(payload: dict, **kwargs) -> dict:

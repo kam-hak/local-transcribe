@@ -25,7 +25,7 @@ MIN_SPAN_LANG_PROB = 0.65
 AUTO_DETECT_MIN_SHARE = 0.15
 SHORT_CLIP_MIN_SHARE = 0.20
 SHORT_CLIP_MIN_MS = 30_000
-ALLOWED_LANGS_MIN_SHARE = 0.05
+NAMED_LANG_MIN_PROB = 0.05
 CLOUD_ASR_MODEL = "scribe_v2"
 DIARIZER_MODEL = "diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf"
 MAX_PUBLISHED_ERROR = 5.0
@@ -44,12 +44,12 @@ def summarize_languages(
     spans: Sequence[SpeechSpan],
     speech_ms: int,
     min_share: float | None = None,
-) -> tuple[tuple[tuple[str, float], ...], str, float]:
-    """Return (language shares sorted descending, dominant language, unclear share).
+) -> tuple[tuple[tuple[str, float], ...], str, tuple[tuple[str, float], ...], float]:
+    """Return (language shares, dominant language, minor shares, unclear share).
 
-    A language counts when its spans with `lang_prob >= MIN_SPAN_LANG_PROB` cover at
-    least `min_share` of `speech_ms`, which defaults to `auto_detect_min_share`. The
-    unclear share is the speech that no counted language accounts for.
+    Speech is clear when its window has `lang_prob >= MIN_SPAN_LANG_PROB`. A language counts
+    when its clear speech covers `min_share` of `speech_ms`, which defaults to
+    `auto_detect_min_share`. Clear speech in other languages is minor.
     """
     if min_share is None:
         min_share = auto_detect_min_share(speech_ms)
@@ -61,23 +61,15 @@ def summarize_languages(
         if span.lang_prob >= MIN_SPAN_LANG_PROB:
             confident[span.language] += dur
 
-    shares = tuple(
-        sorted(
-            (
-                (code, dur / speech_ms)
-                for code, dur in confident.items()
-                if speech_ms > 0 and dur > 0 and dur / speech_ms >= min_share
-            ),
-            key=lambda item: (-item[1], item[0]),
-        )
-    )
-    if not overall:
-        return shares, "en", 0.0
-    unclear = max(0.0, 1.0 - sum(share for _, share in shares))
-    if shares:
-        return shares, shares[0][0], unclear
+    if speech_ms <= 0 or not overall:
+        return (), "en", (), 0.0
+    ranked = sorted(confident.items(), key=lambda item: (-item[1], item[0]))
+    clear = [(code, dur / speech_ms) for code, dur in ranked if dur > 0]
+    shares = tuple(item for item in clear if item[1] >= min_share)
+    minor = tuple(item for item in clear if item[1] < min_share)
+    unclear = max(0.0, 1.0 - sum(share for _, share in clear))
     guess = min(overall.items(), key=lambda item: (-item[1], item[0]))[0]
-    return shares, guess, unclear
+    return shares, shares[0][0] if shares else guess, minor, unclear
 
 
 def _renormalize_span(span: SpeechSpan, allowed: tuple[str, ...]) -> SpeechSpan:
@@ -107,46 +99,49 @@ def _renormalize_span(span: SpeechSpan, allowed: tuple[str, ...]) -> SpeechSpan:
 def renormalize_report(
     report: AcousticReport, allowed_langs: tuple[str, ...] | None
 ) -> AcousticReport:
-    """Restrict every span's language probabilities to `allowed_langs` and recompute shares."""
+    """Restrict every span to `allowed_langs`. Any clear speech in a named language then counts."""
     if not allowed_langs:
         return report
     allowed = tuple(dict.fromkeys(normalize_lang_code(code) for code in allowed_langs))
     spans = tuple(_renormalize_span(span, allowed) for span in report.spans)
-    shares, dominant, unclear = summarize_languages(
-        spans, report.speech_ms, ALLOWED_LANGS_MIN_SHARE
-    )
+    shares, dominant, minor, unclear = summarize_languages(spans, report.speech_ms, 0)
     return replace(
         report,
         spans=spans,
         lang_shares=shares,
         dominant_language=dominant,
+        minor_shares=minor,
         unclear_share=unclear,
+        heard_instead=_heard_instead(report, allowed),
     )
 
 
-def is_unclear(report: AcousticReport) -> bool:
-    """True when enough speech is in an unrecognized language to change the plan."""
-    return report.unclear_share >= auto_detect_min_share(report.speech_ms)
+def _heard_instead(report: AcousticReport, allowed: tuple[str, ...]) -> str | None:
+    """The main language of the speech that is in no named language, if that is most of it."""
+    strange: dict[str, int] = defaultdict(int)
+    for span in report.spans:
+        named = sum(p for code, p in span.lang_probs if code in allowed)
+        if named < NAMED_LANG_MIN_PROB:
+            strange[span.language] += span.end_ms - span.start_ms
+    if 2 * sum(strange.values()) <= report.speech_ms:
+        return None
+    return min(strange, key=lambda code: (-strange[code], code))
 
 
-def only_language(report: AcousticReport) -> str | None:
-    """The language of the whole recording, or None when it is mixed or unclear."""
-    if len(report.lang_shares) > 1 or is_unclear(report):
+def is_unsettled(report: AcousticReport) -> bool:
+    """True when the counted languages leave out enough speech to change the plan."""
+    counted = sum(share for _, share in report.lang_shares)
+    left_out = 1.0 - counted if report.speech_ms > 0 else 0.0
+    return left_out >= auto_detect_min_share(report.speech_ms)
+
+
+def only_language(report: AcousticReport, cfg: TranscribeConfig) -> str | None:
+    """The language of the whole recording, or None when it may be mixed or is unclear."""
+    if len(cfg.allowed_langs or ()) > 1 or len(report.lang_shares) > 1:
+        return None
+    if is_unsettled(report):
         return None
     return report.dominant_language
-
-
-def _plan_langs(report: AcousticReport) -> frozenset[str]:
-    """The counted languages, plus the best guess for unclear speech when there is much of it."""
-    langs = {code for code, _ in report.lang_shares}
-    if is_unclear(report):
-        guesses: dict[str, int] = defaultdict(int)
-        for span in report.spans:
-            if span.language not in langs:
-                guesses[span.language] += span.end_ms - span.start_ms
-        if guesses:
-            langs.add(min(guesses, key=lambda code: (-guesses[code], code)))
-    return frozenset(langs or {report.dominant_language})
 
 
 def _worst_error(model: str, langs: frozenset[str]) -> float:
@@ -163,19 +158,39 @@ def _route_local(langs: frozenset[str]) -> str:
     return WHISPER
 
 
-def _assess(report: AcousticReport) -> tuple[str, bool, tuple[str, ...]]:
-    """Return (local model, cloud_recommended, reasons) for the languages in `report`."""
-    langs = _plan_langs(report)
-    model = _route_local(langs)
+def _assess(
+    report: AcousticReport, cfg: TranscribeConfig
+) -> tuple[str, bool, tuple[str, ...]]:
+    """Return (local model, cloud_recommended, reasons). The first reason sums up; the rest are warnings."""
+    named = frozenset(normalize_lang_code(code) for code in cfg.allowed_langs or ())
+    found = frozenset(code for code, _ in report.lang_shares)
+    langs = named or found or {report.dominant_language}
+    if is_unsettled(report) and not named:
+        model = WHISPER
+    else:
+        model = _route_local(frozenset(langs))
     described = ", ".join(
         f"{code} ({share * 100:.1f}%)" for code, share in report.lang_shares
     ) or (f"{report.dominant_language} (no significant language detected)")
     reasons = [f"Languages: {described}; local model {model}"]
-    if is_unclear(report):
+    if report.heard_instead:
+        reasons.append(
+            f"This sounds like {report.heard_instead}, which -l does not name; "
+            "the transcript may be invented"
+        )
+    if report.unclear_share >= auto_detect_min_share(report.speech_ms):
         reasons.append(
             f"{report.unclear_share * 100:.0f}% of the speech is in an unclear language; "
             "name the languages with -l if you know them"
         )
+    if report.minor_shares and model == PARAKEET_EN:
+        others = ", ".join(code for code, _ in report.minor_shares)
+        reasons.append(
+            f"A little speech sounds like {others}; {model} knows only English, "
+            "so name the languages with -l if that is right"
+        )
+    if cfg.vocab_terms and model != WHISPER and cfg.engine != "cloud":
+        reasons.append(f"--vocab has no effect with {model}")
     flagged = False
     for code in sorted(langs):
         error = PUBLISHED_ERROR[model].get(code)
@@ -195,7 +210,7 @@ def make_plan(
     report: AcousticReport, cfg: TranscribeConfig, cloud_available: bool = False
 ) -> Plan:
     """Choose engine and models for a report. `auto` always plans local; the CLI may flip it."""
-    model, cloud_recommended, reasons = _assess(report)
+    model, cloud_recommended, reasons = _assess(report, cfg)
     if cfg.engine == "cloud":
         reasons = ("Engine set to cloud (ElevenLabs Scribe v2)",) + reasons
         if not cloud_available:

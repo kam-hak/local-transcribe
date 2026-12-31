@@ -1,11 +1,9 @@
-"""Acoustic pre-flight: Silero VAD speech windows and sampled VoxLingua107 language ID."""
+"""Acoustic pre-flight: Silero VAD speech windows and VoxLingua107 language ID."""
 
 from __future__ import annotations
 
-import bisect
 import itertools
 import math
-from collections import Counter
 
 import numpy as np
 
@@ -26,7 +24,6 @@ MERGE_GAP_MS = 400
 SPLIT_OVER_MS = 12_000
 MAX_WINDOW_MS = 10_000
 MIN_WINDOW_MS = 1000
-MAX_LANGID_WINDOWS = 32
 LANGID_TOP_K = 8
 
 
@@ -67,13 +64,6 @@ def build_windows(segments: list[tuple[int, int]]) -> list[tuple[int, int]]:
 
     kept = [w for w in windows if w[1] - w[0] >= MIN_WINDOW_MS]
     return kept or windows
-
-
-def sample_indices(n: int, k: int = MAX_LANGID_WINDOWS) -> list[int]:
-    """`k` evenly spaced indices over range(n), or all of them when n <= k."""
-    if n <= k:
-        return list(range(n))
-    return sorted({round(i * (n - 1) / (k - 1)) for i in range(k)})
 
 
 def _langid_probs(
@@ -117,59 +107,26 @@ def analyze_audio(
     lid_model = cache.get(LANGID_MODEL_FILENAME)
     min_samples = int(lid_model.langid_info.min_audio_ms * SAMPLE_RATE / 1000)
     allowed = frozenset(normalize_lang_code(c) for c in cfg.allowed_langs or ())
-    sampled = sample_indices(len(windows))
-    sampled_probs: list[tuple[tuple[str, float], ...]] = []
-    with lid_model.langid_session() as lid:
-        for idx in sampled:
-            start, end = windows[idx]
-            window_pcm = pcm[start * SAMPLE_RATE // 1000 : end * SAMPLE_RATE // 1000]
-            sampled_probs.append(_langid_probs(lid, window_pcm, min_samples, allowed))
-
-    top_counts = Counter(p[0][0] for p in sampled_probs if p)
-    majority_probs = max(
-        sampled_probs,
-        key=lambda p: (top_counts[p[0][0]], p[0][1]) if p else (0, 0.0),
-        default=(),
-    )
-    sampled_set = set(sampled)
-
     spans = []
-    for idx, (start, end) in enumerate(windows):
-        pos = bisect.bisect_left(sampled, idx)
-        if pos == len(sampled) or (
-            pos > 0 and idx - sampled[pos - 1] <= sampled[pos] - idx
-        ):
-            pos -= 1
-        lang_probs = sampled_probs[pos]
-        borrows_singleton_outlier = (
-            idx not in sampled_set
-            and len(sampled) >= 8
-            and lang_probs
-            and top_counts[lang_probs[0][0]] < 2
-        )
-        if borrows_singleton_outlier:
-            lang_probs = majority_probs
-        language, lang_prob = (
-            lang_probs[0] if lang_probs else (_fallback_language(cfg), 0.0)
-        )
-        spans.append(
-            SpeechSpan(
-                start_ms=start,
-                end_ms=end,
-                lang_probs=lang_probs,
-                language=language,
-                lang_prob=lang_prob,
+    with lid_model.langid_session() as lid:
+        for start, end in windows:
+            window_pcm = pcm[start * SAMPLE_RATE // 1000 : end * SAMPLE_RATE // 1000]
+            lang_probs = _langid_probs(lid, window_pcm, min_samples, allowed)
+            language, lang_prob = (
+                lang_probs[0] if lang_probs else (_fallback_language(cfg), 0.0)
             )
-        )
+            spans.append(SpeechSpan(start, end, lang_probs, language, lang_prob))
 
     speech_ms = sum(s.end_ms - s.start_ms for s in spans)
-    shares, dominant, unclear = summarize_languages(spans, speech_ms)
+    shares, dominant, minor, unclear = summarize_languages(spans, speech_ms)
     raw = AcousticReport(
         duration_ms=duration_ms,
         speech_ms=speech_ms,
         spans=tuple(spans),
         lang_shares=shares,
         dominant_language=dominant,
+        minor_shares=minor,
         unclear_share=unclear,
+        speech=tuple(segments),
     )
     return renormalize_report(raw, cfg.allowed_langs)
