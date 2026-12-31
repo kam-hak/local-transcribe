@@ -37,6 +37,7 @@ testpaths = ["tests"]
 addopts = ["--strict-markers"]
 markers = [
     "metal: needs local GGUF models, ffmpeg and sample audio on an Apple Silicon Mac",
+    "online: asks Hugging Face whether each model address answers",
 ]
 
 [tool.ruff.lint]

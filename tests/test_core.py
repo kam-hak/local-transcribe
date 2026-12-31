@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from local_transcribe.error_rates import PUBLISHED_ERROR
 from local_transcribe.planner import (
     DIARIZER_MODEL,
     auto_detect_min_share,
     make_plan,
+    only_language,
     renormalize_report,
     summarize_languages,
     with_cloud_engine,
@@ -21,6 +23,7 @@ from local_transcribe.segment import (
     rechunk_jsonl_payload,
     segment_words,
     speaker_label,
+    wordless_spans,
 )
 from local_transcribe.types import (
     AcousticReport,
@@ -37,7 +40,6 @@ from local_transcribe.types import (
 
 PARAKEET_EN = "parakeet-unified-en-0.6b-Q8_0.gguf"
 PARAKEET_V3 = "parakeet-tdt-0.6b-v3-Q8_0.gguf"
-QWEN3 = "qwen3-asr-0.6b-Q8_0.gguf"
 WHISPER = "whisper-large-v3-turbo-Q8_0.gguf"
 
 
@@ -141,8 +143,12 @@ def _span(start_s, end_s, *probs):
 
 def _report(spans):
     speech_ms = sum(s.end_ms - s.start_ms for s in spans)
-    shares, dominant = summarize_languages(spans, speech_ms)
-    return AcousticReport(speech_ms + 5000, speech_ms, tuple(spans), shares, dominant)
+    return AcousticReport(
+        speech_ms + 5000,
+        speech_ms,
+        tuple(spans),
+        *summarize_languages(spans, speech_ms),
+    )
 
 
 def test_auto_detect_ignores_languages_under_fifteen_percent():
@@ -224,30 +230,53 @@ def test_english_plus_swahili_routes_to_whisper_and_recommends_cloud():
     assert plan.asr_model == WHISPER
     assert plan.diarizer_model is None
     assert plan.cloud_recommended is True
-    assert any(
-        "Detected sw (33.3% of speech): local model WER > 5%; consider cloud (ElevenLabs Scribe v2)"
-        in r
-        for r in plan.reasons
-    )
+    assert any(r.startswith("sw: ") and "published error" in r for r in plan.reasons)
 
 
 def test_routing_tiers():
-    eu = make_plan(
-        _report([_span(0, 300, ("en", 0.9)), _span(300, 600, ("de", 0.9))]),
-        TranscribeConfig(),
+    def model_for(*langs):
+        spans = [_span(i, i + 1, (code, 0.9)) for i, code in enumerate(langs)]
+        plan = make_plan(_report(spans), TranscribeConfig())
+        return plan.asr_model, plan.cloud_recommended
+
+    assert model_for("es") == (PARAKEET_V3, False)
+    assert model_for("en", "es") == (PARAKEET_V3, False)
+    assert model_for("de") == (PARAKEET_V3, True), "5.2%: close to Whisper, times words"
+    assert model_for("el") == (WHISPER, True), "35% against 13%"
+    assert model_for("ja") == (WHISPER, False)
+    assert model_for("en", "ja") == (WHISPER, False), "the README's own example"
+    assert model_for("mt") == (PARAKEET_V3, True)
+    assert model_for("xx") == (WHISPER, True), "no published rate"
+
+
+def test_every_routed_model_can_be_downloaded_and_has_error_rates():
+    from local_transcribe.models import MODEL_URLS
+
+    for model, rates in PUBLISHED_ERROR.items():
+        assert model in MODEL_URLS
+        assert rates and all(rate > 0 for rate in rates.values())
+
+
+def test_much_unclear_speech_is_reported_and_changes_the_model():
+    # A real case: Spanish read as Galician at 50% was left out, and the plan said English only.
+    report = _report(
+        [_span(0, 370, ("en", 0.98)), _span(370, 1000, ("gl", 0.5), ("es", 0.47))]
     )
-    assert eu.asr_model == PARAKEET_V3 and not eu.cloud_recommended
-    asia = make_plan(
-        _report([_span(0, 300, ("zh", 0.9)), _span(300, 600, ("ja", 0.9))]),
-        TranscribeConfig(),
-    )
-    assert asia.asr_model == QWEN3 and not asia.cloud_recommended
-    mixed = make_plan(
-        _report([_span(0, 300, ("en", 0.9)), _span(300, 600, ("zh", 0.9))]),
-        TranscribeConfig(),
-    )
-    assert mixed.asr_model == WHISPER and mixed.cloud_recommended
-    assert any("need different local models" in r for r in mixed.reasons)
+    assert report.lang_shares == (("en", pytest.approx(0.37)),)
+    assert report.unclear_share == pytest.approx(0.63)
+    assert only_language(report) is None
+
+    plan = make_plan(report, TranscribeConfig())
+
+    assert plan.asr_model == WHISPER
+    assert any("63% of the speech is in an unclear language" in r for r in plan.reasons)
+
+
+def test_a_little_unclear_speech_changes_nothing():
+    report = _report([_span(0, 930, ("en", 0.9)), _span(930, 1000, ("gl", 0.4))])
+    plan = make_plan(report, TranscribeConfig())
+    assert only_language(report) == "en"
+    assert plan.asr_model == PARAKEET_EN and len(plan.reasons) == 1
 
 
 def test_langs_en_renormalization_drops_false_positives():
@@ -355,6 +384,26 @@ def test_clamp_words():
     assert out[0] is words[0]
     assert (out[1].start, out[1].end) == (85_600, 86_000)
     assert out[2].start <= out[2].end
+
+
+def test_clamp_leaves_long_tokens_that_are_full_of_text():
+    spoken_number = Word("2019?", 10_000, 12_300)
+    japanese_sentence = Word(
+        "最初にこの団体がどのように始まったのかを教えて", 5_900, 13_400
+    )
+    words = [spoken_number, japanese_sentence]
+    assert clamp_words(words) == tuple(words)
+
+
+def test_wordless_spans():
+    spans = tuple(
+        SpeechSpan(a, b, (("en", 0.9),), "en", 0.9)
+        for a, b in ((0, 1000), (2000, 5000), (6000, 7000))
+    )
+    words = [Word("a", 100, 300), Word("b", 6900, 7400)]
+    assert wordless_spans(words, spans) == (spans[1],)
+    assert wordless_spans([], spans) == spans
+    assert wordless_spans(words, ()) == ()
 
 
 def test_english_hesitation_pause_stays_in_one_clause():

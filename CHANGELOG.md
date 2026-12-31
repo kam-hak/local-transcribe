@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fix three model addresses. On a Mac without the models, 0.1.0 stopped with `401 Unauthorized` before it transcribed anything.
+- Transcribe recordings with several languages one stretch of speech at a time. Whole sentences used to go missing, or came back translated.
+- Show speech in an unclear language in the plan, and stop choosing the English-only model when there is much of it.
+- Replace the "5% or less" language table, which did not match its source, with the engine's published error rate for each language. Many more languages are now flagged.
+- Remove Qwen3-ASR. Its address never worked, and it returns no times, so word times and speakers would have been invented. Its languages now go to Whisper.
+- Keep the real start of long tokens such as spoken years and whole Japanese sentences. They were cut to their last 0.4 seconds, which moved paragraphs and changed speakers.
+- Name stretches of speech without words in the receipt, and never end a word after the audio does.
+- Hide the engine's start-up log.
 - Remove `transcribe_audio_file` from the package exports. Nothing in the CLI used it; call `decode_audio_pcm`, `analyze_audio`, `make_plan` and `execute_plan` instead, as the CLI does.
 - Hold `transcribe-cpp` below 0.5. A fresh install resolved 0.6.0, which has not yet passed the `metal` tests.
 - Offline tests now cover the privacy rules, the CLI pipeline, the local ASR glue and the language analyzer, and they run with no access to your `.env` files or the network.

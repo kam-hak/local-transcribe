@@ -103,6 +103,7 @@ class AcousticReport:
     spans: tuple[SpeechSpan, ...]
     lang_shares: tuple[tuple[str, float], ...]
     dominant_language: str
+    unclear_share: float = 0.0  # speech in no language of `lang_shares`
 
 
 @dataclass(frozen=True)

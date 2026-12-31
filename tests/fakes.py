@@ -147,10 +147,9 @@ def speech_report(lang_probs: tuple[tuple[str, float], ...], ms: int = 5000):
     from local_transcribe.types import AcousticReport, SpeechSpan
 
     span = SpeechSpan(0, ms, lang_probs, lang_probs[0][0], lang_probs[0][1])
-    shares, dominant = summarize_languages([span], ms)
-    return AcousticReport(ms, ms, (span,), shares, dominant)
+    return AcousticReport(ms, ms, (span,), *summarize_languages([span], ms))
 
 
 ENGLISH = (("en", 0.95), ("de", 0.05))
-# Swahili has no low-WER local model, so the planner flags it for cloud.
+# Swahili's published error rate is far above 5%, so the planner flags it for cloud.
 SWAHILI = (("sw", 0.7), ("en", 0.3))

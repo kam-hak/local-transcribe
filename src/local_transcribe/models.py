@@ -7,17 +7,17 @@ import sys
 from pathlib import Path
 
 import httpx
-import transcribe_cpp
+
+from local_transcribe.engine import transcribe_cpp
 
 _HF = "https://huggingface.co/handy-computer"
 
 MODEL_URLS: dict[str, str] = {
     "silero-vad-v6.2-F32.gguf": f"{_HF}/silero-vad-v6.2-gguf/resolve/main/silero-vad-v6.2-F32.gguf",
-    "lang-id-voxlingua107-ecapa-Q8_0.gguf": f"{_HF}/voxlingua107-ecapa-gguf/resolve/main/lang-id-voxlingua107-ecapa-Q8_0.gguf",
-    "diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf": f"{_HF}/diar-streaming-sortformer-4spk-v2.1-gguf/resolve/main/diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
+    "lang-id-voxlingua107-ecapa-Q8_0.gguf": f"{_HF}/lang-id-voxlingua107-ecapa-gguf/resolve/main/lang-id-voxlingua107-ecapa-Q8_0.gguf",
+    "diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf": f"{_HF}/diar_streaming_sortformer_4spk-v2.1-gguf/resolve/main/diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
     "parakeet-unified-en-0.6b-Q8_0.gguf": f"{_HF}/parakeet-unified-en-0.6b-gguf/resolve/main/parakeet-unified-en-0.6b-Q8_0.gguf",
     "parakeet-tdt-0.6b-v3-Q8_0.gguf": f"{_HF}/parakeet-tdt-0.6b-v3-gguf/resolve/main/parakeet-tdt-0.6b-v3-Q8_0.gguf",
-    "qwen3-asr-0.6b-Q8_0.gguf": f"{_HF}/qwen3-asr-0.6b-gguf/resolve/main/qwen3-asr-0.6b-Q8_0.gguf",
     "whisper-large-v3-turbo-Q8_0.gguf": f"{_HF}/whisper-large-v3-turbo-gguf/resolve/main/whisper-large-v3-turbo-Q8_0.gguf",
 }
 

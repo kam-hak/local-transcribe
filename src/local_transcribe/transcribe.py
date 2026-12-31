@@ -6,19 +6,20 @@ import hashlib
 import itertools
 import os
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import httpx
 import numpy as np
-import transcribe_cpp
 
 from local_transcribe.audio import (
     AUDIO_PREP_DESC,
     SAMPLE_RATE,
     pcm_duration_ms,
 )
+from local_transcribe.engine import transcribe_cpp
 from local_transcribe.models import ModelCache
-from local_transcribe.planner import CLOUD_ASR_MODEL
+from local_transcribe.planner import CLOUD_ASR_MODEL, only_language
 from local_transcribe.segment import join_tokens, segment_words, speaker_label
 from local_transcribe.types import (
     AcousticReport,
@@ -111,15 +112,14 @@ def _words_from_result(res, offset_ms: int) -> list[Word]:
     return _spread_words_over_segments(res.segments, offset_ms)
 
 
-def _asr_kwargs(model, plan: Plan, cfg: TranscribeConfig) -> dict:
+def _asr_kwargs(model, report: AcousticReport, cfg: TranscribeConfig) -> dict:
     caps = model.capabilities
     rank = _TIMESTAMP_RANK.get(caps.max_timestamp_kind, 0)
     timestamps = "word" if rank >= 2 else ("segment" if rank == 1 else "none")
-    language = (
-        plan.dominant_language
-        if len(caps.languages) > 1 and plan.dominant_language in caps.languages
-        else None
-    )
+    # Whisper translates speech that is not in the language it is told.
+    language = only_language(report)
+    if len(caps.languages) <= 1 or language not in caps.languages:
+        language = None
     vocabulary = (
         list(cfg.vocab_terms)
         if cfg.vocab_terms and model.supports("vocabulary")
@@ -139,7 +139,11 @@ def _run_slices(
             res = session.run(piece, **kwargs)
         except transcribe_cpp.InputTooShort:
             continue
-        words.extend(_words_from_result(res, start_ms))
+        # Whisper can end its last segment after the audio does.
+        words.extend(
+            replace(w, start=min(w.start, end_ms), end=min(w.end, end_ms))
+            for w in _words_from_result(res, start_ms)
+        )
         texts.append(res.text)
     return words, join_tokens(texts)
 
@@ -147,8 +151,15 @@ def _run_slices(
 def _transcribe_local(
     model, pcm: np.ndarray, report: AcousticReport, kwargs: dict
 ) -> tuple[list[Word], str]:
+    """Transcribe `pcm`, one stretch of speech at a time when the language is mixed or unclear.
+
+    Given two languages in one piece, both Parakeet and Whisper drop whole sentences.
+    """
     total_ms = pcm_duration_ms(pcm)
     cuts = _silence_cuts(report.spans)
+    stretches = [(0, total_ms)]
+    if only_language(report) is None:
+        stretches = list(itertools.pairwise([0, *cuts, total_ms]))
     max_audio_ms = model.capabilities.max_audio_ms
     window_ms = (
         max_audio_ms - WINDOW_HEADROOM_MS
@@ -162,17 +173,20 @@ def _transcribe_local(
     else:
         limit_ms = total_ms
 
+    def split(limit: int) -> list[tuple[int, int]]:
+        return [
+            (start + a, start + b)
+            for start, end in stretches
+            for a, b in plan_slices(end - start, limit, [c - start for c in cuts])
+        ]
+
     with model.session() as session:
         try:
-            return _run_slices(
-                session, pcm, plan_slices(total_ms, limit_ms, cuts), kwargs
-            )
+            return _run_slices(session, pcm, split(limit_ms), kwargs)
         except transcribe_cpp.InputTooLong:
             if limit_ms <= window_ms:
                 raise
-            return _run_slices(
-                session, pcm, plan_slices(total_ms, window_ms, cuts), kwargs
-            )
+            return _run_slices(session, pcm, split(window_ms), kwargs)
 
 
 def _diarize(model, pcm: np.ndarray) -> tuple[SpeakerTurn, ...]:
@@ -238,8 +252,8 @@ def transcribe_cloud_words(
         ("tag_audio_events", "false"),
     ]
     # Without language_code, Scribe v2 detects the language and follows code-switching.
-    if len(report.lang_shares) <= 1:
-        fields.append(("language_code", plan.dominant_language))
+    if language := only_language(report):
+        fields.append(("language_code", language))
     fields.extend(
         ("keyterms", term) for term in cfg.vocab_terms[:ELEVENLABS_MAX_KEYTERMS]
     )
@@ -283,7 +297,7 @@ def execute_plan(
         cache = model_cache or ModelCache()
         asr_model = cache.get(plan.asr_model)
         raw_words, res_text = _transcribe_local(
-            asr_model, pcm, report, _asr_kwargs(asr_model, plan, cfg)
+            asr_model, pcm, report, _asr_kwargs(asr_model, report, cfg)
         )
         if cfg.diarize and plan.diarizer_model:
             speaker_turns = _diarize(cache.get(plan.diarizer_model), pcm)

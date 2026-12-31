@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 6 * * 1"
 
 jobs:
   test:
@@ -17,4 +19,5 @@ jobs:
       - run: uv pip install -e ".[dev]"
       - run: ruff check .
       - run: ruff format --check .
-      - run: pytest -m "not metal"
+      - run: pytest -m "not metal and not online"
+      - run: pytest -m online

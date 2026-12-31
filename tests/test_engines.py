@@ -1,4 +1,7 @@
 import itertools
+import subprocess
+import sys
+import urllib.request
 from types import SimpleNamespace
 
 import fakes
@@ -11,8 +14,13 @@ from fakes import FakeModelCache
 from local_transcribe import analyze as analyze_mod
 from local_transcribe.analyze import analyze_audio, build_windows, sample_indices
 from local_transcribe.audio import AUDIO_PREP_DESC, decode_audio_pcm, pcm_duration_ms
-from local_transcribe.models import ModelCache, resolve_model_path
-from local_transcribe.planner import CLOUD_ASR_MODEL, DIARIZER_MODEL, make_plan
+from local_transcribe.models import MODEL_URLS, ModelCache, resolve_model_path
+from local_transcribe.planner import (
+    CLOUD_ASR_MODEL,
+    DIARIZER_MODEL,
+    make_plan,
+    summarize_languages,
+)
 from local_transcribe.transcribe import (
     _normalize_elevenlabs_words,
     execute_plan,
@@ -88,6 +96,57 @@ def test_plan_slices_cuts_at_silence():
         (56_000, 70_000),
     ]
     assert plan_slices(5000, 28_000, []) == [(0, 5000)]
+
+
+def _mixed_report(*spans):
+    spans = tuple(SpeechSpan(a, b, ((c, 0.9),), c, 0.9) for a, b, c in spans)
+    speech = sum(s.end_ms - s.start_ms for s in spans)
+    return AcousticReport(
+        spans[-1].end_ms, speech, spans, *summarize_languages(spans, speech)
+    )
+
+
+@pytest.mark.parametrize(
+    "report, n_calls, language",
+    [
+        (_mixed_report((0, 9000, "en"), (11_000, 20_000, "ja")), 2, None),
+        (_mixed_report((0, 9000, "ja"), (11_000, 20_000, "ja")), 1, "ja"),
+    ],
+)
+def test_mixed_languages_run_one_stretch_at_a_time_without_a_hint(
+    report, n_calls, language, tmp_path
+):
+    model = fakes.FakeModel(
+        fakes.caps(languages=("en", "ja"), max_timestamp_kind="segment"),
+        lambda pcm, **kw: fakes.result("x", segments=[fakes.segment("x", 0, 60_000)]),
+    )
+    cfg = TranscribeConfig()
+    plan = make_plan(report, cfg)
+    pcm = np.zeros(20 * 16_000, dtype=np.float32)
+    cache = FakeModelCache(default=model)
+
+    out = execute_plan(plan, pcm, tmp_path / "a.wav", report, cfg, cache)
+
+    assert len(model.calls) == n_calls
+    assert {kw["language"] for _, kw in model.calls} == {language}
+    assert sum(n for n, _ in model.calls) == len(pcm), (
+        "every sample is transcribed once"
+    )
+    assert max(w.end for w in out.words) == 20_000, "no word ends after the audio"
+
+
+def test_importing_the_engine_prints_nothing():
+    code = "import local_transcribe.models"
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, check=True)
+    assert proc.stdout == b"" and proc.stderr == b""
+
+
+@pytest.mark.online
+@pytest.mark.parametrize("url", MODEL_URLS.values(), ids=MODEL_URLS.keys())
+def test_every_model_address_answers(url):
+    head = urllib.request.Request(url, method="HEAD")
+    with urllib.request.urlopen(head, timeout=60) as response:
+        assert response.status == 200
 
 
 class _FakeSession:
