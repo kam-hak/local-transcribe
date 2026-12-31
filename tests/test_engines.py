@@ -12,8 +12,9 @@ import transcribe_cpp
 from fakes import FakeModelCache
 
 from local_transcribe import analyze as analyze_mod
-from local_transcribe.analyze import analyze_audio, build_windows, sample_indices
+from local_transcribe.analyze import analyze_audio, build_windows
 from local_transcribe.audio import AUDIO_PREP_DESC, decode_audio_pcm, pcm_duration_ms
+from local_transcribe.cli import describe_result
 from local_transcribe.models import MODEL_URLS, ModelCache, resolve_model_path
 from local_transcribe.planner import (
     CLOUD_ASR_MODEL,
@@ -24,7 +25,9 @@ from local_transcribe.planner import (
 from local_transcribe.transcribe import (
     _normalize_elevenlabs_words,
     execute_plan,
+    join_short,
     plan_slices,
+    silence_cuts,
     transcribe_cloud_words,
 )
 from local_transcribe.types import (
@@ -81,12 +84,6 @@ def test_build_windows_keeps_short_segments_when_nothing_else():
     assert build_windows([]) == []
 
 
-def test_sample_indices_bounded_and_spread():
-    assert sample_indices(5) == [0, 1, 2, 3, 4]
-    idx = sample_indices(500)
-    assert len(idx) == 32 and idx[0] == 0 and idx[-1] == 499
-
-
 def test_plan_slices_cuts_at_silence():
     slices = plan_slices(70_000, 28_000, [10_000, 25_000, 40_000, 52_000])
     assert slices == [(0, 25_000), (25_000, 52_000), (52_000, 70_000)]
@@ -98,11 +95,13 @@ def test_plan_slices_cuts_at_silence():
     assert plan_slices(5000, 28_000, []) == [(0, 5000)]
 
 
-def _mixed_report(*spans):
+def _mixed_report(*spans, total=None):
+    speech = tuple((a, b) for a, b, _ in spans)
     spans = tuple(SpeechSpan(a, b, ((c, 0.9),), c, 0.9) for a, b, c in spans)
-    speech = sum(s.end_ms - s.start_ms for s in spans)
+    speech_ms = sum(b - a for a, b in speech)
+    shares = summarize_languages(spans, speech_ms)
     return AcousticReport(
-        spans[-1].end_ms, speech, spans, *summarize_languages(spans, speech)
+        total or speech[-1][1], speech_ms, spans, *shares, speech=speech
     )
 
 
@@ -133,6 +132,66 @@ def test_mixed_languages_run_one_stretch_at_a_time_without_a_hint(
         "every sample is transcribed once"
     )
     assert max(w.end for w in out.words) == 20_000, "no word ends after the audio"
+
+
+def test_a_short_reply_is_never_cut_and_joins_its_nearer_neighbour():
+    # A real case: "Never." at 15.4 s fell on the midpoint between two longer stretches.
+    speech = ((10_000, 14_686), (15_410, 15_830), (16_898, 20_000))
+    joined = join_short(speech)
+    assert joined == [(10_000, 15_830), (16_898, 20_000)]
+    assert silence_cuts(joined, 0) == [16_364]
+    assert join_short(((0, 300),)) == [(0, 300)]
+    assert join_short(((0, 300), (400, 600), (9000, 9500))) == [(0, 9500)]
+
+
+def test_quick_turns_are_cut_at_every_silence():
+    # A real case: sentences 0.3 s apart in turn English and Spanish.
+    turns = tuple((i * 1800, i * 1800 + 1500) for i in range(8))
+    assert len(silence_cuts(join_short(turns), 0)) == 7
+
+
+def test_nothing_is_transcribed_where_nobody_speaks(tmp_path):
+    model = fakes.FakeModel(fakes.caps(), lambda pcm, **kw: fakes.result("Thank you."))
+    report = AcousticReport(60_000, 0, (), (), "en")
+    cfg = TranscribeConfig()
+    pcm = np.zeros(60 * 16_000, dtype=np.float32)
+    cache = FakeModelCache(default=model)
+    out = execute_plan(make_plan(report, cfg), pcm, tmp_path / "a", report, cfg, cache)
+    assert model.calls == [] and out.text == "" and out.words == ()
+    assert "! No speech found" in describe_result(out)
+
+
+def test_the_receipt_names_lost_speech_and_unused_vocabulary(tmp_path):
+    model = fakes.FakeModel(
+        fakes.caps(), lambda pcm, **kw: fakes.result(words=[fakes.word("hi", 0, 900)])
+    )
+    report = _mixed_report((0, 1000, "en"), (61_000, 68_000, "en"))
+    cfg = TranscribeConfig(vocab_terms=("Kubernetes",))
+    pcm = np.zeros(68 * 16_000, dtype=np.float32)
+    cache = FakeModelCache(default=model)
+    out = execute_plan(make_plan(report, cfg), pcm, tmp_path / "a", report, cfg, cache)
+    receipt = describe_result(out)
+    assert "! Few or no words for 7s of speech, at 01:01" in receipt
+    assert "Vocabulary:    0 terms" in receipt
+
+
+@pytest.mark.parametrize("code, hint", [("jv", "jw"), ("fil", "tl"), ("ja", "ja")])
+def test_whisper_is_told_a_language_by_its_own_name(code, hint, tmp_path):
+    model = fakes.FakeModel(
+        fakes.caps(languages=("en", "ja", "jw", "tl"), max_timestamp_kind="segment"),
+        lambda pcm, **kw: fakes.result("x"),
+    )
+    report = _mixed_report((0, 9000, code))
+    cfg = TranscribeConfig()
+    pcm = np.zeros(9 * 16_000, dtype=np.float32)
+    cache = FakeModelCache(default=model)
+    execute_plan(make_plan(report, cfg), pcm, tmp_path / "a", report, cfg, cache)
+    assert [kw["language"] for _, kw in model.calls] == [hint]
+
+
+def test_the_engine_loads_with_stderr_closed():
+    code = "import os; os.close(2); import sys; sys.stderr = None; import local_transcribe.models"
+    subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_importing_the_engine_prints_nothing():
@@ -204,60 +263,27 @@ def _candidate(index, code, p):
     )
 
 
-def test_analyze_audio_samples_at_most_32_langid_windows():
-    cache = _FakeAnalysisCache(80)
-    pcm = np.zeros(80 * 48_000, dtype=np.float32)
-    report = analyze_audio(pcm, TranscribeConfig(), cache)
-    assert cache.langid_calls == 32
-    assert len(report.spans) == 80
+def test_analyze_audio_checks_the_language_of_every_window():
+    script = (["en"] * 3 + ["ja"] * 2) * 16
+    cache = _FakeAnalysisCache(80, script)
+    report = analyze_audio(
+        np.zeros(80 * 48_000, dtype=np.float32), TranscribeConfig(), cache
+    )
+    assert [s.language for s in report.spans] == script
+    assert dict(report.lang_shares) == {"en": 0.6, "ja": 0.4}
     assert report.speech_ms == 80 * 1500
-    assert report.dominant_language == "en"
-    assert all(s.lang_probs[1][0] == "ja" for s in report.spans)
+    assert len(report.speech) == 80 and report.speech[1] == (3000, 4500)
 
 
-def _nearest_sample(idx, sampled):
-    """The sampled window nearest `idx`, or None when two are equally near."""
-    dist = sorted((abs(idx - s), s) for s in sampled)
-    return None if dist[0][0] == dist[1][0] else dist[0][1]
-
-
-def test_unsampled_windows_take_the_nearest_sampled_language():
-    n = 80
-    sampled = sample_indices(n)
-    script = ["en"] * 16 + ["de"] * 16  # the first half of the recording is English
-    cache = _FakeAnalysisCache(n, script)
-
-    report = analyze_audio(
-        np.zeros(n * 48_000, dtype=np.float32), TranscribeConfig(), cache
+def test_analyze_audio_reports_unclear_speech(monkeypatch):
+    cache = _FakeAnalysisCache(4)
+    monkeypatch.setattr(
+        analyze_mod, "_langid_probs", lambda *a: (("gl", 0.5), ("es", 0.47))
     )
-
-    lang_of_sample = dict(zip(sampled, script))
-    checked = 0
-    for idx, span in enumerate(report.spans):
-        nearest = _nearest_sample(idx, sampled)
-        if nearest is not None:
-            assert span.language == lang_of_sample[nearest], idx
-            checked += 1
-    assert checked > n // 2
-    assert {s.language for s in report.spans} == {"en", "de"}
-
-
-def test_a_one_off_outlier_sample_does_not_spread_to_its_neighbours():
-    n = 80
-    sampled = sample_indices(n)
-    outlier = sampled[10]
-    script = ["en"] * 32
-    script[10] = "cy"  # one Welsh-sounding window in an English recording
-    cache = _FakeAnalysisCache(n, script)
-
     report = analyze_audio(
-        np.zeros(n * 48_000, dtype=np.float32), TranscribeConfig(), cache
+        np.zeros(192_000, dtype=np.float32), TranscribeConfig(), cache
     )
-
-    assert report.spans[outlier].language == "cy"
-    others = [s.language for i, s in enumerate(report.spans) if i != outlier]
-    assert set(others) == {"en"}
-    assert report.dominant_language == "en"
+    assert report.lang_shares == () and report.unclear_share == 1.0
 
 
 def test_analyze_audio_empty_pcm_uses_allowed_language():

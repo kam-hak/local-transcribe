@@ -23,7 +23,7 @@ from local_transcribe.segment import (
     rechunk_jsonl_payload,
     segment_words,
     speaker_label,
-    wordless_spans,
+    wordless_speech,
 )
 from local_transcribe.types import (
     AcousticReport,
@@ -173,7 +173,7 @@ def test_short_clip_requires_twenty_percent():
     assert [c for c, _ in report.lang_shares] == ["en", "de"]
 
 
-def test_explicit_langs_keep_languages_over_five_percent():
+def test_explicit_langs_keep_every_named_language():
     report = _report(
         [
             _span(0, 930, ("en", 0.9), ("es", 0.05)),
@@ -187,12 +187,13 @@ def test_explicit_langs_keep_languages_over_five_percent():
 
     assert [c for c, _ in renorm.lang_shares] == ["en", "es"]
     assert dict(renorm.lang_shares)["es"] == pytest.approx(100 / 1030)
+    assert dict(report.minor_shares)["es"] == pytest.approx(100 / 1030)
 
     renorm = renormalize_report(
         _report([_span(0, 970, ("en", 0.9)), _span(970, 1000, ("es", 0.9))]),
         ("en", "es"),
     )
-    assert [c for c, _ in renorm.lang_shares] == ["en"], "3% stays under 5%"
+    assert [c for c, _ in renorm.lang_shares] == ["en", "es"], "named, so 3% counts"
 
 
 def test_low_confidence_spans_do_not_count():
@@ -243,6 +244,8 @@ def test_routing_tiers():
     assert model_for("en", "es") == (PARAKEET_V3, False)
     assert model_for("de") == (PARAKEET_V3, True), "5.2%: close to Whisper, times words"
     assert model_for("el") == (WHISPER, True), "35% against 13%"
+    assert model_for("sl") == (WHISPER, True), "3.7 points apart"
+    assert model_for("pl") == (PARAKEET_V3, True), "1.6 points apart"
     assert model_for("ja") == (WHISPER, False)
     assert model_for("en", "ja") == (WHISPER, False), "the README's own example"
     assert model_for("mt") == (PARAKEET_V3, True)
@@ -257,26 +260,80 @@ def test_every_routed_model_can_be_downloaded_and_has_error_rates():
         assert rates and all(rate > 0 for rate in rates.values())
 
 
-def test_much_unclear_speech_is_reported_and_changes_the_model():
+@pytest.mark.parametrize("named, model", [(None, WHISPER), (("en", "es"), PARAKEET_V3)])
+def test_much_unclear_speech_is_reported_and_changes_the_model(named, model):
     # A real case: Spanish read as Galician at 50% was left out, and the plan said English only.
     report = _report(
         [_span(0, 370, ("en", 0.98)), _span(370, 1000, ("gl", 0.5), ("es", 0.47))]
     )
     assert report.lang_shares == (("en", pytest.approx(0.37)),)
     assert report.unclear_share == pytest.approx(0.63)
-    assert only_language(report) is None
 
+    cfg = TranscribeConfig(allowed_langs=named)
+    report = renormalize_report(report, named)
+    plan = make_plan(report, cfg)
+
+    assert plan.asr_model == model
+    assert only_language(report, cfg) is None
+    assert any("unclear language" in r for r in plan.reasons) == (named is None)
+    assert not plan.cloud_recommended, "a guess does not suggest the cloud"
+
+
+def test_a_little_speech_in_another_language_is_named_but_changes_nothing():
+    report = _report([_span(0, 890, ("en", 0.9)), _span(890, 1000, ("ja", 0.99))])
     plan = make_plan(report, TranscribeConfig())
+    assert report.minor_shares == (("ja", pytest.approx(0.11)),)
+    assert only_language(report, TranscribeConfig()) == "en"
+    assert plan.asr_model == PARAKEET_EN
+    assert any("sounds like ja" in r for r in plan.reasons)
 
-    assert plan.asr_model == WHISPER
-    assert any("63% of the speech is in an unclear language" in r for r in plan.reasons)
+    named = TranscribeConfig(allowed_langs=("en", "ja"))
+    report = renormalize_report(report, named.allowed_langs)
+    assert only_language(report, named) is None
+    assert make_plan(report, named).asr_model == WHISPER
 
 
-def test_a_little_unclear_speech_changes_nothing():
-    report = _report([_span(0, 930, ("en", 0.9)), _span(930, 1000, ("gl", 0.4))])
-    plan = make_plan(report, TranscribeConfig())
-    assert only_language(report) == "en"
-    assert plan.asr_model == PARAKEET_EN and len(plan.reasons) == 1
+def test_the_model_covers_every_named_language_even_if_unheard():
+    named = TranscribeConfig(allowed_langs=("en", "ja"))
+    report = renormalize_report(_report([_span(0, 100, ("en", 0.99))]), ("en", "ja"))
+    assert make_plan(report, named).asr_model == WHISPER
+    assert only_language(report, named) is None, "so quick turns are still cut apart"
+
+
+def test_naming_the_wrong_language_warns():
+    report = _report([_span(0, 900, ("en", 0.99)), _span(900, 1000, ("ja", 0.9))])
+    wrong = renormalize_report(report, ("ja",))
+    assert wrong.heard_instead == "en" and wrong.lang_shares == (("ja", 1.0),)
+    plan = make_plan(wrong, TranscribeConfig(allowed_langs=("ja",)))
+    assert any("sounds like en" in r for r in plan.reasons)
+    assert renormalize_report(report, ("en",)).heard_instead is None
+    # Spanish read as Galician still has some Spanish in it.
+    close = _report([_span(0, 900, ("gl", 0.8), ("es", 0.15))])
+    assert renormalize_report(close, ("es",)).heard_instead is None
+
+
+def test_vocabulary_that_the_model_ignores_is_said():
+    cfg = TranscribeConfig(vocab_terms=("Kubernetes",))
+    english = make_plan(_report([_span(0, 100, ("en", 0.9))]), cfg)
+    japanese = make_plan(_report([_span(0, 100, ("ja", 0.9))]), cfg)
+    assert any("--vocab has no effect" in r for r in english.reasons)
+    assert not any("--vocab" in r for r in japanese.reasons)
+
+
+@pytest.mark.parametrize(
+    "heard, named",
+    [("iw", "he"), ("no", "nb"), ("nn", "no"), ("jw", "jv"), ("tl", "fil")],
+)
+def test_other_names_for_a_language_find_its_error_rate(heard, named):
+    # A real case: with -l en,he the detector's "iw" was ignored and Hebrew became English.
+    code = normalize_lang_code(heard)
+    assert code == normalize_lang_code(named)
+    assert code in PUBLISHED_ERROR[WHISPER]
+
+
+def test_every_error_rate_is_under_a_name_the_tool_uses():
+    for rates in PUBLISHED_ERROR.values():
+        assert [c for c in rates if normalize_lang_code(c) != c] == []
 
 
 def test_langs_en_renormalization_drops_false_positives():
@@ -386,8 +443,15 @@ def test_clamp_words():
     assert out[2].start <= out[2].end
 
 
+def test_clamp_keeps_the_start_of_a_word_that_ends_a_sentence():
+    # Parakeet writes the full stop only when speech resumes, here 4 seconds later.
+    assert clamp_words([Word("document.", 1000, 5600)]) == (
+        Word("document.", 1000, 1400),
+    )
+
+
 def test_clamp_leaves_long_tokens_that_are_full_of_text():
-    spoken_number = Word("2019?", 10_000, 12_300)
+    spoken_number = Word("2019", 10_000, 12_000)
     japanese_sentence = Word(
         "最初にこの団体がどのように始まったのかを教えて", 5_900, 13_400
     )
@@ -395,15 +459,23 @@ def test_clamp_leaves_long_tokens_that_are_full_of_text():
     assert clamp_words(words) == tuple(words)
 
 
-def test_wordless_spans():
-    spans = tuple(
-        SpeechSpan(a, b, (("en", 0.9),), "en", 0.9)
-        for a, b in ((0, 1000), (2000, 5000), (6000, 7000))
-    )
-    words = [Word("a", 100, 300), Word("b", 6900, 7400)]
-    assert wordless_spans(words, spans) == (spans[1],)
-    assert wordless_spans([], spans) == spans
-    assert wordless_spans(words, ()) == ()
+def test_wordless_speech():
+    speech = ((0, 1000), (3000, 5000), (7000, 8000), (9000, 9300))
+    words = [Word("hello", 100, 900), Word("there", 7100, 7800)]
+    assert wordless_speech(words, speech) == ((3000, 5000),), "0.3 s is not reported"
+    assert wordless_speech([], speech) == speech[:3]
+    assert wordless_speech(words, ()) == ()
+
+
+def test_wordless_speech_accepts_words_without_length():
+    words = [Word("w", t, t + 80) for t in range(0, 6000, 600)]
+    assert wordless_speech(words, ((0, 6000),)) == ()
+
+
+def test_wordless_speech_sees_through_a_stretched_word():
+    # A real case: the last English word ran on over a lost Japanese sentence.
+    words = [Word("in", 100, 300), Word("greenhouse.", 350, 9000)]
+    assert wordless_speech(words, ((0, 1200), (4000, 8900))) == ((4000, 8900),)
 
 
 def test_english_hesitation_pause_stays_in_one_clause():

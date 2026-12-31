@@ -3,12 +3,14 @@
 ## Unreleased
 
 - Fix three model addresses. On a Mac without the models, 0.1.0 stopped with `401 Unauthorized` before it transcribed anything.
-- Transcribe recordings with several languages one stretch of speech at a time. Whole sentences used to go missing, or came back translated.
-- Show speech in an unclear language in the plan, and stop choosing the English-only model when there is much of it.
+- Cut recordings with several languages at every silence and transcribe each piece on its own. Whole sentences used to go missing, or came back translated.
+- Check the language of every stretch of speech, not 32 samples. Show small shares and unclear speech in the plan, and stop choosing the English-only model when there is much of it.
+- With `-l`, choose a model that covers every named language, and warn when the speech sounds like none of them. `-l en,he` used to ignore Hebrew, and the same went for Norwegian, Javanese and Filipino.
 - Replace the "5% or less" language table, which did not match its source, with the engine's published error rate for each language. Many more languages are now flagged.
 - Remove Qwen3-ASR. Its address never worked, and it returns no times, so word times and speakers would have been invented. Its languages now go to Whisper.
-- Keep the real start of long tokens such as spoken years and whole Japanese sentences. They were cut to their last 0.4 seconds, which moved paragraphs and changed speakers.
-- Name stretches of speech without words in the receipt, and never end a word after the audio does.
+- Stop giving the last word before a pause to the next speaker or paragraph.
+- Name stretches of speech with few or no words in the receipt, say when no speech was found, and do not transcribe silence.
+- Say when `--vocab` has no effect, and stop recording it as used.
 - Hide the engine's start-up log.
 - Remove `transcribe_audio_file` from the package exports. Nothing in the CLI used it; call `decode_audio_pcm`, `analyze_audio`, `make_plan` and `execute_plan` instead, as the CLI does.
 - Hold `transcribe-cpp` below 0.5. A fresh install resolved 0.6.0, which has not yet passed the `metal` tests.

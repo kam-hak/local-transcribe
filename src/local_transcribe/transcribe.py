@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import itertools
+import math
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -20,13 +22,17 @@ from local_transcribe.audio import (
 from local_transcribe.engine import transcribe_cpp
 from local_transcribe.models import ModelCache
 from local_transcribe.planner import CLOUD_ASR_MODEL, only_language
-from local_transcribe.segment import join_tokens, segment_words, speaker_label
+from local_transcribe.segment import (
+    join_tokens,
+    segment_words,
+    speaker_label,
+    wordless_speech,
+)
 from local_transcribe.types import (
     AcousticReport,
     Plan,
     Provenance,
     SpeakerTurn,
-    SpeechSpan,
     TranscribeConfig,
     TranscriptResult,
     Word,
@@ -37,21 +43,38 @@ LONG_INPUT_MS = 15 * 60 * 1000
 LONG_CHUNK_MS = 10 * 60 * 1000
 SHORT_WINDOW_CHUNK_MS = 28_000
 WINDOW_HEADROOM_MS = 2000
+MIN_PAUSE_MS = 400
+MIN_STRETCH_MS = 1000
+MIN_SLICE_MS = 100
 _TIMESTAMP_RANK = {"none": 0, "segment": 1, "word": 2, "token": 3}
 _SENTENCEPIECE_SPACE = "▁"
+WHISPER_CODES = {"jv": "jw", "fil": "tl"}
 
 ELEVENLABS_MAX_UPLOAD_BYTES = 3 * 1024**3
 ELEVENLABS_MAX_KEYTERMS = 100
 
 
-def _silence_cuts(spans: tuple[SpeechSpan, ...]) -> list[int]:
-    """Midpoints (ms) of the silences between consecutive speech spans."""
-    ordered = sorted(spans, key=lambda s: s.start_ms)
+def silence_cuts(speech: Sequence[tuple[int, int]], min_gap_ms: int) -> list[int]:
+    """Midpoints (ms) of the silences of at least `min_gap_ms`."""
     return [
-        (a.end_ms + b.start_ms) // 2
-        for a, b in itertools.pairwise(ordered)
-        if b.start_ms > a.end_ms
+        (a_end + b_start) // 2
+        for (_, a_end), (b_start, _) in itertools.pairwise(speech)
+        if b_start - a_end >= min_gap_ms
     ]
+
+
+def join_short(speech: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Join each stretch under `MIN_STRETCH_MS` to the nearer neighbour: the models drop lone short words."""
+    out = list(speech)
+    while len(out) > 1:
+        i = min(range(len(out)), key=lambda i: out[i][1] - out[i][0])
+        if out[i][1] - out[i][0] >= MIN_STRETCH_MS:
+            break
+        before = out[i][0] - out[i - 1][1] if i > 0 else math.inf
+        after = out[i + 1][0] - out[i][1] if i + 1 < len(out) else math.inf
+        left = i - 1 if before <= after else i
+        out[left : left + 2] = [(out[left][0], out[left + 1][1])]
+    return out
 
 
 def plan_slices(total_ms: int, limit_ms: int, cuts: list[int]) -> list[tuple[int, int]]:
@@ -117,7 +140,8 @@ def _asr_kwargs(model, report: AcousticReport, cfg: TranscribeConfig) -> dict:
     rank = _TIMESTAMP_RANK.get(caps.max_timestamp_kind, 0)
     timestamps = "word" if rank >= 2 else ("segment" if rank == 1 else "none")
     # Whisper translates speech that is not in the language it is told.
-    language = only_language(report)
+    language = only_language(report, cfg)
+    language = WHISPER_CODES.get(language, language)
     if len(caps.languages) <= 1 or language not in caps.languages:
         language = None
     vocabulary = (
@@ -134,6 +158,8 @@ def _run_slices(
     words: list[Word] = []
     texts: list[str] = []
     for start_ms, end_ms in slices:
+        if end_ms - start_ms < MIN_SLICE_MS:
+            continue
         piece = pcm[start_ms * SAMPLE_RATE // 1000 : end_ms * SAMPLE_RATE // 1000]
         try:
             res = session.run(piece, **kwargs)
@@ -149,17 +175,22 @@ def _run_slices(
 
 
 def _transcribe_local(
-    model, pcm: np.ndarray, report: AcousticReport, kwargs: dict
+    model,
+    pcm: np.ndarray,
+    report: AcousticReport,
+    cfg: TranscribeConfig,
+    kwargs: dict,
 ) -> tuple[list[Word], str]:
     """Transcribe `pcm`, one stretch of speech at a time when the language is mixed or unclear.
 
     Given two languages in one piece, both Parakeet and Whisper drop whole sentences.
     """
     total_ms = pcm_duration_ms(pcm)
-    cuts = _silence_cuts(report.spans)
+    cuts = silence_cuts(report.speech, MIN_PAUSE_MS)
     stretches = [(0, total_ms)]
-    if only_language(report) is None:
-        stretches = list(itertools.pairwise([0, *cuts, total_ms]))
+    if only_language(report, cfg) is None:
+        turns = silence_cuts(join_short(report.speech), 0)
+        stretches = list(itertools.pairwise([0, *turns, total_ms]))
     max_audio_ms = model.capabilities.max_audio_ms
     window_ms = (
         max_audio_ms - WINDOW_HEADROOM_MS
@@ -252,7 +283,7 @@ def transcribe_cloud_words(
         ("tag_audio_events", "false"),
     ]
     # Without language_code, Scribe v2 detects the language and follows code-switching.
-    if language := only_language(report):
+    if language := only_language(report, cfg):
         fields.append(("language_code", language))
     fields.extend(
         ("keyterms", term) for term in cfg.vocab_terms[:ELEVENLABS_MAX_KEYTERMS]
@@ -296,11 +327,14 @@ def execute_plan(
     if plan.engine == "local":
         cache = model_cache or ModelCache()
         asr_model = cache.get(plan.asr_model)
-        raw_words, res_text = _transcribe_local(
-            asr_model, pcm, report, _asr_kwargs(asr_model, report, cfg)
-        )
-        if cfg.diarize and plan.diarizer_model:
-            speaker_turns = _diarize(cache.get(plan.diarizer_model), pcm)
+        vocab_used = asr_model.supports("vocabulary")
+        raw_words, res_text = [], ""
+        if report.speech_ms > 0:  # Whisper invents sentences for silence and noise
+            raw_words, res_text = _transcribe_local(
+                asr_model, pcm, report, cfg, _asr_kwargs(asr_model, report, cfg)
+            )
+            if cfg.diarize and plan.diarizer_model:
+                speaker_turns = _diarize(cache.get(plan.diarizer_model), pcm)
         asr_model_id = plan.asr_model
         diarizer_model = plan.diarizer_model if cfg.diarize else None
     else:
@@ -309,6 +343,7 @@ def execute_plan(
         )
         asr_model_id = cloud_model_id()
         diarizer_model = f"{asr_model_id}_diarize" if cfg.diarize else None
+        vocab_used = True
 
     words, utterances, chunks = segment_words(
         raw_words,
@@ -326,8 +361,8 @@ def execute_plan(
         diarization_enabled=cfg.diarize,
         allowed_langs=cfg.allowed_langs,
         lang_distribution=report.lang_shares,
-        vocab_count=len(cfg.vocab_terms),
-        vocab_sha256=_vocab_sha256(cfg),
+        vocab_count=len(cfg.vocab_terms) if vocab_used else 0,
+        vocab_sha256=_vocab_sha256(cfg) if vocab_used else None,
         chunking_strategy=CHUNKING_STRATEGY,
         elapsed_ms=round((time.monotonic() - t0) * 1000),
     )
@@ -339,4 +374,6 @@ def execute_plan(
         dominant_language=plan.dominant_language,
         duration_ms=pcm_duration_ms(pcm) if len(pcm) else report.duration_ms,
         provenance=provenance,
+        no_speech=report.speech_ms == 0,
+        wordless=wordless_speech(words, report.speech),
     )
