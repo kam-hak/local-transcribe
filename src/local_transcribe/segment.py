@@ -111,6 +111,25 @@ def clamp_words(words: Sequence[Word]) -> tuple[Word, ...]:
     return tuple(out)
 
 
+def end_with_speech(
+    words: Sequence[Word], speech: Sequence[tuple[int, int]]
+) -> list[Word]:
+    """End a word with closing punctuation where the speech it starts in ends.
+
+    Parakeet writes the mark when speech resumes, so the word seems to last through the pause
+    and overlaps the next speaker.
+    """
+    starts = [start for start, _ in speech]
+    out = []
+    for w in words:
+        i = bisect.bisect_right(starts, w.start) - 1
+        ends_sentence = w.text.rstrip(TRAILING_QUOTES)[-1:] in CLOSING_MARKS
+        if ends_sentence and i >= 0 and w.start < speech[i][1] < w.end:
+            w = replace(w, end=speech[i][1])
+        out.append(w)
+    return out
+
+
 class _IntervalIndex:
     """Find the interval with the largest overlap with, or nearest to, a query interval."""
 

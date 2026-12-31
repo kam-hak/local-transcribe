@@ -23,12 +23,25 @@ _MODEL_DIRS = (
     Path(".local") / "share" / "local-transcribe" / "models",
     Path("Library") / "Application Support" / "Hex" / "models",
 )
+METAL_MODELS = (
+    "silero-vad-v6.2-F32.gguf",
+    "lang-id-voxlingua107-ecapa-Q8_0.gguf",
+    "parakeet-unified-en-0.6b-Q8_0.gguf",
+    "diar_streaming_sortformer_4spk-v2.1-Q8_0.gguf",
+)
 _SCRUBBED_ENV = (
     "ELEVENLABS_API_KEY",
     "ELEVENLABS_BASE_URL",
     "LOCAL_TRANSCRIBE_CLOUD_MODEL",
     "LOCAL_TRANSCRIBE_MODELS_DIR",
 )
+
+
+def _model_exists(name: str) -> bool:
+    chosen = os.getenv("LOCAL_TRANSCRIBE_MODELS_DIR")
+    folders = [Path(chosen).expanduser()] if chosen else []
+    folders += [_REAL_HOME / folder for folder in _MODEL_DIRS]
+    return any((folder / name).is_file() for folder in folders)
 
 
 def _network_blocked(*args, **kwargs):
@@ -46,6 +59,10 @@ def isolated_env(tmp_path_factory, monkeypatch, request):
     would enter the test process and turn "key unset" cases into real uploads.
     """
     is_metal = request.node.get_closest_marker("metal") is not None
+    if is_metal and (missing := [m for m in METAL_MODELS if not _model_exists(m)]):
+        pytest.skip(
+            f"run local-transcribe -d on an English recording first: no {missing[0]}"
+        )
     home = tmp_path_factory.mktemp("home")
     if is_metal:
         for rel in _MODEL_DIRS:

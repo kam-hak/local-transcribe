@@ -13,6 +13,7 @@ import re
 import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from importlib.metadata import version
 from pathlib import Path
 
 from local_transcribe.planner import make_plan, renormalize_report, with_cloud_engine
@@ -210,9 +211,9 @@ def _restrict(
 def confirm_batch(
     items: list[PlannedFile], cfg: TranscribeConfig, prompt_allowed: bool
 ) -> TranscribeConfig:
-    """Resolve cloud recommendations once for the whole batch; may update plans and cfg in place."""
+    """Ask once about the files flagged for the cloud, if a key is set; may update plans and cfg in place."""
     flagged = [item for item in items if item.plan.cloud_recommended]
-    if not flagged or cfg.engine != "auto":
+    if not flagged or cfg.engine != "auto" or not cloud_available():
         return cfg
     if not prompt_allowed:
         eprint(
@@ -225,22 +226,16 @@ def confirm_batch(
         flagged = [item for item in items if item.plan.cloud_recommended]
         if not flagged:
             return cfg
-        cloud_note = "" if cloud_available() else " (ELEVENLABS_API_KEY not set)"
         eprint(
             f"{len(flagged)} file(s) flagged: published error rate above 5%, or none."
         )
         eprint("  [L] Continue with local model (default)")
-        eprint(
-            f"  [c] Switch flagged files to cloud (ElevenLabs Scribe v2){cloud_note}"
-        )
+        eprint("  [c] Upload flagged files to the cloud (ElevenLabs Scribe v2)")
         eprint("  [r] Restrict languages (e.g. en,es) and re-plan")
         choice = ask("Choice [L/c/r]: ").lower()
         if choice in ("", "l", "local"):
             return cfg
         if choice in ("c", "cloud"):
-            if not cloud_available():
-                eprint("ELEVENLABS_API_KEY not set; cloud unavailable.")
-                continue
             for item in flagged:
                 item.plan = with_cloud_engine(item.plan)
             return cfg
@@ -482,6 +477,9 @@ def _transcribe_parser() -> argparse.ArgumentParser:
         "(default: <FILE>.transcript.jsonl next to each input)",
     )
     add_transcribe_options(parser)
+    parser.add_argument(
+        "--version", action="version", version=version("local-transcribe")
+    )
     parser.add_argument(
         "--plan",
         action="store_true",

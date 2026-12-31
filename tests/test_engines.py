@@ -161,6 +161,25 @@ def test_nothing_is_transcribed_where_nobody_speaks(tmp_path):
     assert "! No speech found" in describe_result(out)
 
 
+def test_the_last_word_of_a_turn_keeps_its_speaker(tmp_path):
+    words = [fakes.word("wall.", 5360, 7040), fakes.word("I", 7040, 7120)]
+    turns = [fakes.speaker_segment(0, 5680, 1), fakes.speaker_segment(6640, 13_600, 2)]
+    model = fakes.FakeModel(
+        fakes.caps(),
+        lambda pcm, **kw: fakes.result(words=words),
+        diarize=lambda pcm: turns,
+    )
+    report = _mixed_report((2210, 5630, "en"), (6626, 13_534, "en"))
+    cfg = TranscribeConfig(diarize=True)
+    pcm = np.zeros(14 * 16_000, dtype=np.float32)
+    cache = FakeModelCache(default=model)
+    out = execute_plan(make_plan(report, cfg), pcm, tmp_path / "a", report, cfg, cache)
+    assert [(w.text, w.end, w.speaker) for w in out.words] == [
+        ("wall.", 5630, "A"),
+        ("I", 7120, "B"),
+    ]
+
+
 def test_the_receipt_names_lost_speech_and_unused_vocabulary(tmp_path):
     model = fakes.FakeModel(
         fakes.caps(), lambda pcm, **kw: fakes.result(words=[fakes.word("hi", 0, 900)])

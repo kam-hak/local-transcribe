@@ -19,6 +19,7 @@ from local_transcribe.planner import (
 from local_transcribe.segment import (
     assign_speakers_and_languages,
     clamp_words,
+    end_with_speech,
     join_tokens,
     rechunk_jsonl_payload,
     segment_words,
@@ -441,6 +442,25 @@ def test_clamp_words():
     assert out[0] is words[0]
     assert (out[1].start, out[1].end) == (85_600, 86_000)
     assert out[2].start <= out[2].end
+
+
+def test_the_last_word_before_a_pause_ends_with_the_speech():
+    # Real times: "wall." overlapped the next speaker, who starts at 6.6 s, more than its own.
+    speech = ((2210, 5630), (6626, 13_534))
+    words = [
+        Word("north", 5000, 5360),
+        Word("wall.", 5360, 7040),
+        Word("I", 7040, 7120),
+        Word("cheaper", 13_000, 14_000),
+        Word("late.", 14_000, 15_000),
+    ]
+    out = end_with_speech(words, speech)
+    assert out[1] == Word("wall.", 5360, 5630)
+    assert out[:1] + out[2:] == words[:1] + words[2:], "others keep their times"
+
+    turns = [SpeakerTurn(0, 5680, "x"), SpeakerTurn(6640, 13_600, "y")]
+    spoken = assign_speakers_and_languages(out[:3], turns)
+    assert [w.speaker for w in spoken] == ["A", "A", "B"]
 
 
 def test_clamp_keeps_the_start_of_a_word_that_ends_a_sentence():
